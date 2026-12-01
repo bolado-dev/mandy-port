@@ -32,7 +32,7 @@ Mandy Port apunta a equipos modestos: **RTX 4060 de 8 GB y Ryzen 7 5800X**, con 
 | Arranque, intro, logos, pantallas de carga | ✅ Se ven (los dos planos de presentación) |
 | Prólogo (primer interior) | ✅ Carga y se juega; interiores con luz ambiente sustituta |
 | Tiempo hasta el mundo | ~62–69 s |
-| Fps en el mundo | **~7 fps** (135–150 ms/frame); objetivo 15 fps |
+| Fps en el mundo | **~11 fps** (~88 ms/frame de mediana, p90 ~104 ms; perfil Series S, RTX 4060 8 GB, Ryzen 7 5800X, con los interruptores de [AGENTS.md](AGENTS.md)); objetivo 15 fps (66 ms) |
 | Problemas conocidos | Cristal con grano, bordes del pelo punteados, algunas superficies negras por texturas sin cargar |
 
 El cuello de botella es mantener coherente la memoria unificada emulada (copias y esperas en la

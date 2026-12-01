@@ -5,8 +5,10 @@ Profile: Xbox Series S. Scene: the prologue's first interior, ~4,500 draws per f
 
 ## Best measured so far
 
-Median **139 ms/frame (7.2 fps)**, p90 181 ms, 5-minute run, no errors, with the recommended
-switches from the README plus the ambient light and shadow fixes.
+Median **87.9 ms/frame (11.4 fps)**, p90 103.9 ms (2026-11-30), no errors, with the configuration
+listed in [AGENTS.md](../AGENTS.md). Earlier best: 139 ms (2026-11-26). The breakdown below is
+from 2026-11-26; the current one is in AGENTS.md (recording ~57 ms per thread, preparation ~39 ms,
+card ~77 % busy).
 
 ## One frame, by part (~135 ms)
 

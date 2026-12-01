@@ -43,7 +43,7 @@ Measured on Windows 11, Ryzen 7 5800X, RTX 4060 8 GB, 32 GB RAM, NVMe, Series S 
 | Boot, intro, logos, loading screens | ✅ Shown — both presentation planes (3D + 4K UI) are composited |
 | Prologue (first interior) | ✅ Loads and plays; interiors lit by an ambient stand-in for ray-traced light |
 | Time to world | ~62–69 s from launch |
-| Frame rate in the world | **~7 fps** (135–150 ms/frame median) — the target is 15 fps |
+| Frame rate in the world | **~11 fps** (~88 ms/frame median, p90 ~104 ms; Series S profile, RTX 4060 8 GB, Ryzen 7 5800X, with the switches in [AGENTS.md](AGENTS.md)) — the target is 15 fps (66 ms) |
 | Stability | 5-minute sessions run without errors; one device removal seen in a long test day |
 | Known image issues | Grainy glass, stippled hair edges, some black surfaces from textures not yet resident |
 
@@ -153,8 +153,11 @@ Logging: `VICTORY_LOG=victory_loader=trace,info` (a release build logs info and 
 4. **Faster start-up** — parallel DirectStorage reads, pipeline library warmed during the intro.
 5. The three compute shaders that still do not translate (glass prefilter, two VFX passes).
 
-Realistic target after 1–3: 80–90 ms per frame (11–12 fps); 15 fps also needs lighter
-layer-side GPU passes. Details: [docs/roadmap.md](docs/roadmap.md).
+Status on 2026-12-01: ~88 ms per frame (~11 fps). Done since the roadmap was written: texture
+eviction for 8 GB cards (1), copy-back only of what the CPU reads (2, `VICTORY_WC_NO_BACK` +
+`VICTORY_WC_READBACK`). The limit now is recording: the title's recording threads spend ~57 ms per
+frame inside the layer, mostly building descriptor tables. See [AGENTS.md](AGENTS.md) for the
+current bottlenecks and [docs/roadmap.md](docs/roadmap.md) for the original plan.
 
 ## Repository layout
 
