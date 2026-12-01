@@ -11,6 +11,7 @@ Plan de trabajo para quien optimice este fork (personas o agentes de IA). Reúne
 3. **Un cambio por medición.** Cada cambio va detrás de una variable `VICTORY_*` que por defecto lo deja apagado. Solo pasa a encendido por defecto cuando cumple los criterios del apartado 4.
 4. **Mide antes y después con el protocolo del apartado 4.** No des por buena una mejora con una sola pasada.
 5. **Anota cada resultado** en `CLAUDE.md` y en la tabla del apartado 15: cifra, fecha, commit y configuración.
+5b. **Obligatorio (proyecto colaborativo): [task-status.md](task-status.md).** Antes de empezar una tarea, márcala `en curso` con tu nombre, fecha y rama, y sube ese cambio en un commit propio antes de escribir código. Al terminar o al parar, actualiza su fila con el estado y el resultado medido. No empieces una tarea que otra persona tiene `en curso`. Las reglas completas están al principio de ese documento.
 6. **Las rutas de archivo de este documento son de otros forks** (apartado 3). En tu fork busca el equivalente por nombre de módulo, función o variable. No asumas que existe igual.
 7. **Pregunta al usuario antes de** borrar datos (carpetas `run-*`, cachés), tocar ajustes del sistema (BIOS, registro, panel de NVIDIA) o lanzar pruebas de más de 30 minutos.
 8. **Si una hipótesis de este documento resulta falsa al medir, dilo y sigue con la siguiente.** Las estimaciones de ahorro son orientativas, no objetivos que haya que forzar.

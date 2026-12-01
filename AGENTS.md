@@ -63,6 +63,8 @@ Measured with no gain or broken (do not repeat without a new reason): `VICTORY_T
 
 ## Rules for contributors and agents
 
+- **Mandatory, before any work on a plan task:** claim it in [docs/task-status.md](docs/task-status.md). Set it to `en curso` with your name, the date and your branch, and commit and push that change alone before writing code. When you finish or stop, update its row with the state and the measured result. Never take a task someone else has `en curso`.
+
 - No game files, dumps, shaders or extracted assets in commits.
 - Every behaviour change goes behind an off-by-default switch until measured. Report numbers with the configuration and the commit.
 - Large files: `host.rs`, `draw.rs`, `shadow.rs` and `emit/lower.rs` are huge. Search first, then read only the range you need.
