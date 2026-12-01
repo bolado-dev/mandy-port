@@ -157,7 +157,7 @@ Status on 2026-12-01: ~88 ms per frame (~11 fps). Done since the roadmap was wri
 eviction for 8 GB cards (1), copy-back only of what the CPU reads (2, `VICTORY_WC_NO_BACK` +
 `VICTORY_WC_READBACK`). The limit now is recording: the title's recording threads spend ~57 ms per
 frame inside the layer, mostly building descriptor tables. See [AGENTS.md](AGENTS.md) for the
-current bottlenecks and [docs/roadmap.md](docs/roadmap.md) for the original plan.
+current bottlenecks and [docs/roadmap.md](docs/roadmap.md) for the original plan, and [docs/optimization-plan.md](docs/optimization-plan.md) (Spanish) for the current optimization plan.
 
 ## Repository layout
 

@@ -70,6 +70,8 @@ Measured with no gain or broken (do not repeat without a new reason): `VICTORY_T
 
 ## Where to look next
 
+The full phased plan (diagnosis, settings, ports, textures, memory, recording, GPU, stability) is in [docs/optimization-plan.md](docs/optimization-plan.md), in Spanish.
+
 The open problems, in order of payoff:
 
 1. Recording cost per call, mainly building descriptor tables for constant views 16-byte aligned and indices past the NVIDIA heap cap. Promising approach: shader-side descriptor records, as in the VIctory-xmem fork.
