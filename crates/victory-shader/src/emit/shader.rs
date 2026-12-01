@@ -80,6 +80,8 @@ pub const USER_VIEW_BIAS: u32 = 0x103;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
+    /// `[earlydepthstencil]` (pixel shaders; no feature bit).
+    pub const EARLY_DEPTH: u64 = 1 << 3;
     pub const RAW_BUFFERS: u64 = 1 << 4;
     pub const DOUBLES: u64 = 1 << 2;
     pub const STENCIL_REF: u64 = 1 << 11;
@@ -130,6 +132,30 @@ pub(crate) struct Geometry {
 /// RDNA3 took a page fault and removed the device.
 static VIEW_LIMIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+/// `VICTORY_CBV_RAW=1` (off by default): a constant buffer a shader reads
+/// through a descriptor table or the heap (not a root CBV) is read as a raw
+/// buffer (`rawBufferLoad`) from a raw SRV in its slot. The host can then
+/// view the title's constant data where its host copy holds it, 16-byte
+/// aligned as on the console, where a constant buffer view needs 256: a
+/// table holding such a view no longer has to be made afresh with its data
+/// copied per draw. Read by the host too (`victory_gpu`), which makes its
+/// table slots for constant views raw views then. Part of the translation
+/// (the fingerprint lists every `VICTORY_*` the translator reads).
+pub fn cbv_raw() -> bool {
+    #[cfg(test)]
+    if TEST_CBV_RAW.get() {
+        return true;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CBV_RAW").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For a test on its own thread: [`cbv_raw`] on.
+    pub(crate) static TEST_CBV_RAW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// See [`VIEW_LIMIT`]: `null_slot` is the last slot of the host's view heap, kept null.
 pub fn set_view_heap_limit(null_slot: u32) {
     VIEW_LIMIT.store(null_slot, std::sync::atomic::Ordering::Relaxed);
@@ -137,7 +163,84 @@ pub fn set_view_heap_limit(null_slot: u32) {
 
 /// See [`VIEW_LIMIT`]: the null slot shaders translated now clamp view indices to (0: none).
 pub fn view_heap_limit() -> u32 {
+    #[cfg(test)]
+    if let n @ 1.. = TEST_TEXTURE_USE.get() {
+        return n;
+    }
     VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For a test on its own thread: texture-use marks on, with this view
+    /// heap limit (0: as the process says).
+    pub(crate) static TEST_TEXTURE_USE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Texture-use feedback (`VICTORY_TEXTURE_USE`, read by the host, which
+/// calls [`set_texture_use`] before the first shader is translated): every
+/// texture a shader picks from the view heap by index also stores, at dword
+/// `index` of the raw unordered view at view-heap slot
+/// [`texture_use_slot`], the stamp it reads from dword
+/// [`texture_use_stamp`] of the same view. The host writes a new stamp at
+/// each present and reads the buffer back now and then: for every slot,
+/// the last frame a shader sampled it. Part of the translation (the
+/// fingerprint keys on it); needs a view heap limit (0: no marks).
+static TEXTURE_USE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// See [`TEXTURE_USE`].
+pub fn set_texture_use(on: bool) {
+    TEXTURE_USE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// See [`TEXTURE_USE`]: whether shaders translated now mark the textures
+/// they pick by index (and a heap limit to place the buffer by is known).
+pub fn texture_use() -> bool {
+    #[cfg(test)]
+    if TEST_TEXTURE_USE.get() >= 2 {
+        return true;
+    }
+    TEXTURE_USE.load(std::sync::atomic::Ordering::Relaxed) && view_heap_limit() >= 2
+}
+
+/// See [`TEXTURE_USE`]: in pixel shaders, the lanes that mark: the wave's
+/// first active lane and every lane whose index is a multiple of this (a
+/// power of two; 1: every lane, 32 and more: the first active lane only).
+/// The others store past the buffer's end, which the view drops.
+/// `VICTORY_TEXTURE_USE_EVERY` (read by the host). Part of the translation.
+static TEXTURE_USE_EVERY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
+/// See [`TEXTURE_USE_EVERY`] (rounded up to a power of two, at least 1).
+pub fn set_texture_use_every(n: u32) {
+    TEXTURE_USE_EVERY.store(n.max(1).next_power_of_two(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// See [`TEXTURE_USE_EVERY`].
+pub fn texture_use_every() -> u32 {
+    TEXTURE_USE_EVERY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// See [`TEXTURE_USE`]: of the shaders translated in this process, those
+/// with marks, the marks, and the pixel shaders of them that declare early
+/// depth (`Shader::early_depth`) and that do not.
+static TEXTURE_USE_COUNTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// See [`TEXTURE_USE_COUNTS`].
+pub fn texture_use_counts() -> [u64; 4] {
+    TEXTURE_USE_COUNTS.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// See [`TEXTURE_USE`]: the view-heap slot of the raw unordered view the
+/// marks go to: the one before the null slot.
+pub fn texture_use_slot() -> u32 {
+    view_heap_limit().saturating_sub(1)
+}
+
+/// See [`TEXTURE_USE`]: the dword of the stamp, past every slot a view
+/// index can be clamped to (`0..=view_heap_limit()`). The buffer holds
+/// `texture_use_stamp() + 1` dwords.
+pub fn texture_use_stamp() -> u32 {
+    view_heap_limit() + 1
 }
 
 pub(crate) struct Shader {
@@ -174,6 +277,15 @@ pub(crate) struct Shader {
     /// Thread-group shared memory, in dwords.
     pub lds_dwords: u32,
     lds: Option<V>,
+    /// [`TEXTURE_USE`]: the marks' view and the stamp read from it (made
+    /// in the entry block), and the marks stored.
+    use_marks: Option<(V, V)>,
+    pub texture_marks: u32,
+    /// A pixel shader whose marks are its only writes and which neither
+    /// discards nor exports depth or coverage: it declares early depth
+    /// and stencil (a write of an unordered view otherwise makes the
+    /// card run the shader before the depth test, for hidden pixels too).
+    pub early_depth: bool,
     main: V,
     pub entry: usize,
 }
@@ -227,6 +339,9 @@ impl Shader {
             wave_size: None,
             lds_dwords: 0,
             lds: None,
+            use_marks: None,
+            texture_marks: 0,
+            early_depth: false,
             main,
             entry,
         }
@@ -413,7 +528,7 @@ impl Shader {
         props: (u32, u32),
     ) -> V {
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
-        let limit = VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
+        let limit = view_heap_limit();
         // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)
         let index = if !sampler && limit != 0 {
             let null = self.m.i32(limit);
@@ -441,6 +556,12 @@ impl Shader {
             flags::RESOURCE_HEAP
         };
         self.nonuniform_handles += u32::from(nonuniform);
+        // A texture (kinds 1-9, read: no UAV bit) picked from the heap:
+        // its slot is marked as sampled (`TEXTURE_USE`).
+        let kind = props.0 & 0xff;
+        if !sampler && limit != 0 && props.0 & 0x1000 == 0 && (1..=9).contains(&kind) && texture_use() {
+            self.mark_texture_use(block, index);
+        }
         let (s, n) = (self.m.bool(sampler), self.m.bool(nonuniform));
         let h = self.op(
             block,
@@ -451,6 +572,72 @@ impl Shader {
             &[index, s, n],
         );
         self.annotate(block, h, props.0, props.1)
+    }
+
+    /// See [`TEXTURE_USE`]: stores the stamp at dword `index` (a view
+    /// index already clamped to the heap) of the marks' view, in `block`.
+    /// One plain store per lane: the lanes of a wave that pick the same
+    /// slot write the same dword with the same value, which the card
+    /// merges; no atomics, no branch, no clearing between frames.
+    fn mark_texture_use(&mut self, block: usize, index: V) {
+        let (h, stamp) = match self.use_marks {
+            Some(marks) => marks,
+            None => {
+                let entry = self.entry;
+                let at = self.m.i32(texture_use_slot());
+                let (f, f2) = (self.m.bool(false), self.m.bool(false));
+                let h = self.op(
+                    entry,
+                    "createHandleFromHeap",
+                    Attr::ReadNone,
+                    self.t.handle,
+                    218,
+                    &[at, f, f2],
+                );
+                let h = self.annotate(entry, h, 11 | 0x1000, 0);
+                let i32t = self.t.i32;
+                let iu = self.m.undef(i32t);
+                let byte = self.m.i32(texture_use_stamp() * 4);
+                let (mask, align) = (self.m.i8(1), self.m.i32(4));
+                let res = self.t.res_ret;
+                let r = self.op(entry, "rawBufferLoad.f32", Attr::ReadOnly, res, 139, &[h, byte, iu, mask, align]);
+                let x = self.m.extract(entry, r, 0);
+                let stamp = self.m.cast(entry, super::bitcode::Cast::Bitcast, x, i32t);
+                // (Not RAW_BUFFERS: the validator does not count a raw
+                // view picked from the heap as one: "Flags must match usage".)
+                self.flags |= flags::RESOURCE_HEAP;
+                self.use_marks = Some((h, stamp));
+                (h, stamp)
+            }
+        };
+        let i32t = self.t.i32;
+        let iu = self.m.undef(i32t);
+        let k2 = self.m.i32(2);
+        let mut byte = self.m.bin(block, super::bitcode::Bin::Shl, index, k2);
+        // Pixel shaders: 1 lane in `every` (and the wave's first) marks.
+        let every = texture_use_every();
+        if self.pixel && every > 1 {
+            let (i1, past) = (self.t.i1, self.m.i32((texture_use_stamp() + 1) * 4));
+            let first = self.op(block, "waveIsFirstLane", Attr::ReadOnly, i1, 110, &[]);
+            let lane = self.op(block, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+            let (low, zero) = (self.m.i32(every - 1), self.m.i32(0));
+            let bits = self.m.bin(block, super::bitcode::Bin::And, lane, low);
+            let picked = self.m.cmp(block, super::bitcode::pred::EQ, bits, zero);
+            let marks = self.m.bin(block, super::bitcode::Bin::Or, first, picked);
+            byte = self.m.select(block, marks, byte, past);
+            self.flags |= flags::WAVE_OPS;
+        }
+        let (mask, align) = (self.m.i8(1), self.m.i32(4));
+        let void = self.t.void;
+        self.op(
+            block,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            void,
+            140,
+            &[h, byte, iu, stamp, iu, iu, iu, mask, align],
+        );
+        self.texture_marks += 1;
     }
 
     /// The finished container.
@@ -476,6 +663,24 @@ impl Shader {
                     self.flags &= !flag;
                 }
             }
+        }
+        // A pixel shader whose only writes are the texture-use marks: early
+        // depth and stencil, as the title's shader had (it wrote nothing),
+        // unless discarding or exporting depth, coverage or stencil makes
+        // the test after the shader something that differs.
+        if self.pixel && self.texture_marks > 0 {
+            let (discards, writes) = self.m.discards_and_writes_besides(texture_use_slot());
+            let exports = self.outputs.iter().any(|o| matches!(o.kind, 14 | 17..=20));
+            if !discards && !writes && !exports {
+                self.flags |= flags::EARLY_DEPTH;
+                self.early_depth = true;
+            }
+            let c = &TEXTURE_USE_COUNTS[if self.early_depth { 2 } else { 3 }];
+            c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        if self.texture_marks > 0 {
+            TEXTURE_USE_COUNTS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            TEXTURE_USE_COUNTS[1].fetch_add(u64::from(self.texture_marks), std::sync::atomic::Ordering::Relaxed);
         }
         // Unordered views outside pixel and compute programs (memory by
         // address), as DXC counts them: ranges declared below, not views

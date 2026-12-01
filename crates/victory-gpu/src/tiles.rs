@@ -98,6 +98,24 @@ fn small_when_full_mb() -> u64 {
 /// megabyte.
 const SMALL_TILES: u32 = 16;
 
+/// `VICTORY_TILES_TAIL_ALWAYS=1` (off by default): as
+/// [`small_when_full_mb`] with no cap on the tiles given in all: on a full
+/// card an upload still gives its texture's smallest held levels their tiles
+/// (the packed ones, then standard ones from the smallest up, at most
+/// [`SMALL_TILES`] tiles a texture), so a copy made level by level shows
+/// blurred from them instead of reading zeros. (Run wc-256k of 30/11: with
+/// `VICTORY_TILES_SMALL_WHEN_FULL_MB=256` and 400 MB of tiles given, the cap
+/// was always reached, and 117-127 slots a census read zeros from such
+/// copies for the whole run.)
+fn tail_always() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TILES_TAIL_ALWAYS").is_some_and(|v| v == "1"))
+}
+
+/// Since the start: uploads on a full card whose smallest levels got tiles
+/// they had not by [`tail_always`].
+pub(crate) static TAIL_ALWAYS: [AtomicU64; 1] = [const { AtomicU64::new(0) }; 1];
+
 /// Whether textures are made this way: the switch
 /// (`VICTORY_LEVELS_ON_DEMAND=1`; off by default), and a card that reads
 /// zeros from, and drops writes to, levels without memory (tiled resources
@@ -153,11 +171,49 @@ pub(crate) fn given_total() -> u64 {
     STATS[2].load(Ordering::Relaxed)
 }
 
+/// The bytes of the pool's heaps now (for the card's census).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn pool_bytes() -> u64 {
+    STATS[3].load(Ordering::Relaxed)
+}
+
+/// Tiles in a heap made from now on: `VICTORY_TILE_HEAP_MB` (16 to 64; 64,
+/// [`HEAP_TILES`], unless set). Smaller heaps empty, and go back to the
+/// card, sooner (plan `texturas-8gb.md` 4c: 133 MB of the pool's 320 stood
+/// free with no heap ever given back). Never fewer than the most a level
+/// takes (256 tiles, 16 MiB).
+fn heap_tiles() -> u32 {
+    static TILES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *TILES.get_or_init(|| {
+        std::env::var("VICTORY_TILE_HEAP_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(HEAP_TILES, |mb| ((mb.clamp(16, 64) << 20) / TILE) as u32)
+    })
+}
+
+/// `VICTORY_TILE_HEAP_MB` set: a texture's tiles are taken from the fullest
+/// heap that has them free, not the first (heaps left empty go back).
+fn fullest_first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TILE_HEAP_MB").is_some())
+}
+
+/// Of heaps with these free tiles (`None`: an empty place), the one to take
+/// `count` tiles from: the first that has them, or with `fullest` the one
+/// with the fewest free that has them.
+fn pick_heap(free: &[Option<u32>], count: u32, fullest: bool) -> Option<usize> {
+    let fits = free.iter().enumerate().filter_map(|(i, f)| f.filter(|&f| f >= count).map(|f| (i, f)));
+    if fullest { fits.min_by_key(|&(i, f)| (f, i)).map(|(i, _)| i) } else { fits.map(|(i, _)| i).next() }
+}
+
 /// One heap of the pool and its free runs of tiles (first tile, tiles), in
 /// order, no two touching.
 struct Heap {
     heap: ID3D12Heap,
     free: Vec<(u32, u32)>,
+    /// Its tiles in all.
+    tiles: u32,
 }
 
 // SAFETY: a heap of the device, named only in queue and device calls, which
@@ -183,12 +239,14 @@ fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u3
         return None;
     }
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    let found = pool.iter().position(|h| h.as_ref().is_some_and(|h| h.free_tiles() >= count));
+    let free: Vec<Option<u32>> = pool.iter().map(|h| h.as_ref().map(Heap::free_tiles)).collect();
+    let found = pick_heap(&free, count, fullest_first());
     let index = match found {
         Some(index) => index,
         None => {
+            let heap_tiles = heap_tiles().max(count);
             let desc = D3D12_HEAP_DESC {
-                SizeInBytes: u64::from(HEAP_TILES) * TILE,
+                SizeInBytes: u64::from(heap_tiles) * TILE,
                 Properties: D3D12_HEAP_PROPERTIES {
                     Type: D3D12_HEAP_TYPE_DEFAULT,
                     ..Default::default()
@@ -204,9 +262,10 @@ fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u3
             }
             let fresh = Heap {
                 heap: made?,
-                free: vec![(0, HEAP_TILES)],
+                free: vec![(0, heap_tiles)],
+                tiles: heap_tiles,
             };
-            STATS[3].fetch_add(u64::from(HEAP_TILES) * TILE, Ordering::Relaxed);
+            STATS[3].fetch_add(u64::from(heap_tiles) * TILE, Ordering::Relaxed);
             match pool.iter().position(Option::is_none) {
                 Some(index) => {
                     pool[index] = Some(fresh);
@@ -256,10 +315,11 @@ fn give_back(index: usize, runs: &[(u32, u32)]) {
         }
     }
     h.free = joined;
-    let all_free = h.free_tiles() == HEAP_TILES;
+    let tiles = h.tiles;
+    let all_free = h.free_tiles() == tiles;
     if all_free && pool.iter().flatten().count() > 1 {
         pool[index] = None;
-        STATS[3].fetch_sub(u64::from(HEAP_TILES) * TILE, Ordering::Relaxed);
+        STATS[3].fetch_sub(u64::from(tiles) * TILE, Ordering::Relaxed);
         STATS[8].fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -410,7 +470,19 @@ impl Tiled {
         // waiting: a write of the card's into no memory is lost.
         // On a full card, with `VICTORY_TILES_SMALL_WHEN_FULL_MB`, the
         // smallest held levels too: this list writes every level whole.
-        let small = if room { 0 } else { self.small_levels(held) };
+        // `VICTORY_TILES_TAIL_ALWAYS=1`: the smallest held levels whatever the
+        // tiles given so far, so that no copy reads zeros for want of them.
+        let small = if room {
+            0
+        } else if tail_always() {
+            let bits = self.small_levels_within(held, u64::MAX);
+            if bits != 0 && self.without_locked(&given, bits) != 0 {
+                TAIL_ALWAYS[0].fetch_add(1, Ordering::Relaxed);
+            }
+            bits
+        } else {
+            self.small_levels(held)
+        };
         if small != 0 {
             BLANK[2].fetch_add(u64::from(small.count_ones()), Ordering::Relaxed);
         }
@@ -475,7 +547,12 @@ impl Tiled {
     /// the smallest level, so that a view shown from the first of them
     /// reads no level without memory.
     fn small_levels(&self, held: u32) -> u32 {
-        let cap = small_when_full_mb() << 20;
+        self.small_levels_within(held, small_when_full_mb() << 20)
+    }
+
+    /// [`Tiled::small_levels`] with a cap of `cap` bytes of tiles given in
+    /// all (0: none; `u64::MAX`: no cap).
+    fn small_levels_within(&self, held: u32, cap: u64) -> u32 {
         if cap == 0 || STATS[2].load(Ordering::Relaxed) >= cap {
             return 0;
         }
@@ -679,6 +756,12 @@ impl Tiled {
         (shown != u32::MAX).then_some(shown)
     }
 
+    /// The levels the title held at the last upload (a bit a level; 0: none,
+    /// or never uploaded).
+    pub(crate) fn held_levels(&self) -> u32 {
+        self.held.load(Ordering::Relaxed)
+    }
+
     /// Whether level `level` has tiles.
     #[cfg(test)]
     fn has_tiles(&self, level: u32) -> bool {
@@ -705,6 +788,60 @@ impl Tiled {
     pub(crate) fn given_bytes(&self) -> u64 {
         let given = self.given.lock().unwrap_or_else(|e| e.into_inner());
         given.runs.iter().map(|run| u64::from(run.2) * TILE).sum()
+    }
+}
+
+/// Textures made without memory whose host copy went while something else
+/// still held the texture (a descriptor slot, a list not yet run), with
+/// their tiles: kept until only this holds the texture ([`outlived_sweep`]).
+/// `VICTORY_TILES_OUTLIVE=0`: the tiles go back with the host copy, as
+/// before (the page faults of 28/11).
+static OUTLIVED: Mutex<Vec<(ID3D12Resource, Tiled)>> = Mutex::new(Vec::new());
+
+/// Counts: textures that waited so, and of them the ones whose tiles went
+/// back since.
+pub(crate) static OUTLIVED_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn outlive_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TILES_OUTLIVE").is_none_or(|v| v != "0"))
+}
+
+/// The host copy of `texture` goes: its tiles go back once nothing else
+/// holds the texture, and the card has finished what ran by then.
+pub(crate) fn outlive(texture: ID3D12Resource, tiled: Tiled) {
+    if !outlive_on() || crate::host::references(&texture) == 1 {
+        // Only this holds it: both go as the host copy did (retired by it).
+        crate::host::retire((texture, tiled));
+        return;
+    }
+    let n = OUTLIVED_STATS[0].fetch_add(1, Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        tracing::info!(
+            "textures made without memory whose host copy went while a slot or a list still held them: {n} so far, {} of them gone since with their tiles (VICTORY_TILES_OUTLIVE)",
+            OUTLIVED_STATS[1].load(Ordering::Relaxed)
+        );
+    }
+    OUTLIVED.lock().unwrap_or_else(|e| e.into_inner()).push((texture, tiled));
+}
+
+/// Lets the textures of [`OUTLIVED`] that only it holds go, with their
+/// tiles, once the submissions running now have finished (the texture is
+/// released before its tiles go back).
+pub(crate) fn outlived_sweep() {
+    let free: Vec<(ID3D12Resource, Tiled)> = {
+        let mut all = OUTLIVED.lock().unwrap_or_else(|e| e.into_inner());
+        if all.is_empty() {
+            return;
+        }
+        let (free, kept): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut *all).into_iter().partition(|(texture, _)| crate::host::references(texture) == 1);
+        *all = kept;
+        free
+    };
+    OUTLIVED_STATS[1].fetch_add(free.len() as u64, Ordering::Relaxed);
+    for pair in free {
+        crate::host::retire(pair);
     }
 }
 
@@ -1524,6 +1661,20 @@ void look() {
         assert_eq!(tiled.claim(1 << (u32::from(LEVELS) - 1)), 1 << (u32::from(LEVELS) - 1));
         tiled.unclaim(small);
         assert_eq!(tiled.claim(small), small);
+    }
+
+    #[test]
+    fn tile_heaps_fullest_first_leaves_the_emptier_to_go_back() {
+        // Free tiles of four places, one empty (its heap went back).
+        let free = [Some(900), None, Some(40), Some(300)];
+        // The first that fits, as before.
+        assert_eq!(pick_heap(&free, 30, false), Some(0));
+        // The fullest that fits: the emptier heaps get no new tiles, so
+        // they empty as their textures go and go back to the card.
+        assert_eq!(pick_heap(&free, 30, true), Some(2));
+        assert_eq!(pick_heap(&free, 41, true), Some(3));
+        assert_eq!(pick_heap(&free, 901, true), None);
+        assert_eq!(pick_heap(&[Some(10), Some(10)], 5, true), Some(0), "ties: the first");
     }
 
     /// On the software adapter unless `VICTORY_TILES_TEST_CARD=1`.

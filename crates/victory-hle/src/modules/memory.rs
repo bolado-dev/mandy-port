@@ -65,6 +65,12 @@ fn released(at: usize, len: usize) {
 
 /// A free call's flags: what it did to `[at, at + len)`.
 fn freed(at: usize, len: usize, kind: u32) {
+    // GPU-read-only notes (`VICTORY_GPU_RO_SKIP`) of freed or decommitted
+    // memory go; splitting or joining placeholders keeps them.
+    if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
+        victory_gpu::title_memory_gpu_ro_freed(at, len);
+        victory_gpu::title_memory_wc_freed(at, len);
+    }
     if kind & MEM_RELEASE != 0 && kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
         released(at, len);
     } else {
@@ -207,6 +213,13 @@ pub extern "system" fn VirtualAlloc2FromApp(
 }
 
 pub extern "system" fn VirtualFree(at: *mut c_void, len: usize, kind: u32) -> i32 {
+    // In a pool of the GPU side's heaps (zero copy, `VICTORY_L0_POOLS`): the
+    // driver's memory, which no host call frees or decommits; the bytes stay
+    // and the call says it was done.
+    if !at.is_null() && victory_gpu::zerocopy::contains(at as usize, len.max(1)) {
+        tracing::debug!(at = format_args!("{at:p}"), len, kind = format_args!("{kind:#x}"), "VirtualFree in a pool of the GPU side's heaps: left as it is");
+        return 1;
+    }
     let Some(f) = kernelbase!("VirtualFree", Free) else { return 0 };
     // SAFETY: as above.
     let ok = unsafe { f(at, len, kind) };

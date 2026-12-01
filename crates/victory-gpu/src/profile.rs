@@ -2134,6 +2134,83 @@ impl Symbols {
     }
 }
 
+/// Every thread of the process but the calling one, each looked at once
+/// ([`Sampler::capture`]) and its stack walked and named as the report
+/// names frames (ours through the PDB with their lines, title code as
+/// `title+0x...`): what the freeze watchdog writes (`crate::freeze`).
+pub(crate) fn dump_stacks() -> String {
+    let mut config = Config::new(1, PathBuf::new());
+    config.most = 4096;
+    config.depth = MAX_DEPTH;
+    config.stack = 512 << 10;
+    config.inline = false;
+    let mut sampler = Sampler::new(config);
+    let mut previous: HANDLE = null_mut();
+    let mut ids = Vec::new();
+    loop {
+        let mut next = null_mut();
+        // SAFETY: our own process; `previous` is null or the handle the
+        // last pass gave, closed once passed on.
+        let status = unsafe {
+            let status =
+                NtGetNextThread(GetCurrentProcess(), previous, THREAD_QUERY_LIMITED_INFORMATION, 0, 0, &mut next);
+            if !previous.is_null() {
+                CloseHandle(previous);
+            }
+            status
+        };
+        if status != 0 || next.is_null() {
+            break;
+        }
+        previous = next;
+        // SAFETY: a thread handle just opened.
+        let id = unsafe { GetThreadId(next) };
+        if id != 0 && id != sampler.me {
+            ids.push(id);
+        }
+    }
+    for id in ids {
+        sampler.follow(id, Role::Busy, null_mut(), None);
+    }
+    // Every stack first (the threads stand still as briefly as in a look),
+    // names afterwards.
+    let mut stacks: Vec<(u32, String, u64, Option<(Vec<u64>, bool)>)> = Vec::new();
+    for at in 0..sampler.threads.len() {
+        let walked = sampler.capture(at).map(|(got, _)| {
+            let (n, whole, _) = sampler.walk(at, got);
+            (sampler.frames[..n].to_vec(), whole)
+        });
+        let t = &sampler.threads[at];
+        stacks.push((t.id, t.name.clone(), t.start, walked));
+    }
+    let mut symbols = Symbols::new(false);
+    symbols.refresh();
+    let mut out = String::new();
+    for (id, name, start, walked) in stacks {
+        let start_name = {
+            let r = symbols.resolve(start) as usize;
+            let f = symbols.resolved[r].funcs.last().copied();
+            f.map_or_else(String::new, |f| symbols.funcs[f as usize].name.clone())
+        };
+        let _ = writeln!(out, "thread {id} {name:?} (started at {start_name}):");
+        let Some((frames, whole)) = walked else {
+            let _ = writeln!(out, "    [its registers could not be read]");
+            continue;
+        };
+        for &frame in &frames {
+            let r = symbols.resolve(frame) as usize;
+            let resolved = &symbols.resolved[r];
+            let names: Vec<&str> = resolved.funcs.iter().map(|&f| symbols.funcs[f as usize].name.as_str()).collect();
+            let line = resolved.line.map(|l| symbols.lines[l as usize].as_str()).unwrap_or("");
+            let _ = writeln!(out, "    {frame:#x} {} {line}", names.join(" <- "));
+        }
+        if !whole {
+            let _ = writeln!(out, "    [the walk stopped before the thread's first frame]");
+        }
+    }
+    out
+}
+
 // ---------------------------------------------------------------------
 // The report.
 // ---------------------------------------------------------------------

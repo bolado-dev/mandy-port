@@ -1003,3 +1003,21 @@ fn what_looking_costs() {
         thread.join().unwrap();
     }
 }
+
+/// The freeze watchdog's dump: every other thread, its frames named (ours
+/// by the PDB), nothing read outside the copies.
+#[test]
+fn every_threads_stack_is_dumped() {
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let other = std::thread::Builder::new()
+        .name("victory-dump-test".into())
+        .spawn(move || {
+            let _ = rx.recv();
+        })
+        .expect("a thread");
+    let dump = super::dump_stacks();
+    drop(tx);
+    other.join().expect("joined");
+    assert!(dump.contains("victory-dump-test"), "{dump}");
+    assert!(dump.lines().filter(|l| l.starts_with("    0x")).count() > 3, "{dump}");
+}

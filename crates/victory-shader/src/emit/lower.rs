@@ -6140,7 +6140,44 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
-        let h = self.handle(site, src, false, (13, 0x1_0000))?;
+        // `VICTORY_CBV_RAW`: a table's or the heap's constant buffer read
+        // as raw bytes (root CBVs stay constant buffers).
+        let raw = super::shader::cbv_raw() && !matches!(src, Source::Built { .. });
+        let h = self.handle(site, src, false, if raw { (11, 0) } else { (13, 0x1_0000) })?;
+        if raw {
+            let constant = match addr {
+                V::Const(_) if matches!(soffset, Operand::Scalar { code: NULL, .. }) && extra.is_none() => {
+                    Some(*offset as u32)
+                }
+                _ => None,
+            };
+            let mut rows: HashMap<u32, V> = HashMap::new();
+            for k in 0..count {
+                let x = match constant {
+                    Some(base) => {
+                        let byte = base + 4 * k;
+                        let row = match rows.get(&(byte >> 4)) {
+                            Some(&r) => r,
+                            None => {
+                                let at = self.s.m.i32(byte & !15);
+                                let r = self.raw_load(h, at, 0xf);
+                                rows.insert(byte >> 4, r);
+                                r
+                            }
+                        };
+                        let x = self.s.m.extract(c, row, (byte >> 2) & 3);
+                        self.as_int(x)
+                    }
+                    None => {
+                        let off = self.s.m.i32(4 * k);
+                        let a = self.s.m.bin(c, Bin::Add, addr, off);
+                        self.raw_dword(h, a)
+                    }
+                };
+                self.write(inst, Reg::S(code + k as u8), x, None);
+            }
+            return Ok(());
+        }
         let constant = match addr {
             V::Const(_)
                 if matches!(soffset, Operand::Scalar { code: NULL, .. }) && extra.is_none() =>
@@ -6568,6 +6605,22 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::S(code + k as u8), x, None);
         }
         Ok(())
+    }
+
+    /// `rawBufferLoad.f32` of the dwords of `mask` at byte `a` of raw
+    /// buffer `h` (the result's components as floats).
+    fn raw_load(&mut self, h: V, a: V, mask: u8) -> V {
+        let c = self.cur;
+        let mask = self.s.m.i8(mask);
+        let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+        self.s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 139, &[h, a, u, mask, al])
+    }
+
+    /// The dword at a computed byte address (a multiple of 4) of raw buffer `h`.
+    fn raw_dword(&mut self, h: V, a: V) -> V {
+        let r = self.raw_load(h, a, 1);
+        let x = self.s.m.extract(self.cur, r, 0);
+        self.as_int(x)
     }
 
     /// The dword at a computed byte address of a constant buffer.
@@ -11204,7 +11257,9 @@ impl<'a> Lower<'a> {
             // A constant buffer read per lane (a dynamically indexed array).
             // shortcut: the console's CBV descriptor is taken to have a 16-byte
             // stride, as the vector loads of whole rows suggest.
-            let h = self.handle(site, src, false, (13, 0x1_0000))?;
+            // `VICTORY_CBV_RAW`: from its table slot's raw view.
+            let raw = super::shader::cbv_raw() && !matches!(src, Source::Built { .. });
+            let h = self.handle(site, src, false, if raw { (11, 0) } else { (13, 0x1_0000) })?;
             let byte = match index {
                 Some(i) => {
                     let sixteen = self.s.m.i32(16);
@@ -11219,7 +11274,7 @@ impl<'a> Lower<'a> {
             for k in 0..count {
                 let four = self.s.m.i32(4 * k);
                 let a = self.s.m.bin(c, Bin::Add, byte, four);
-                let x = self.cbuffer_dword(h, a);
+                let x = if raw { self.raw_dword(h, a) } else { self.cbuffer_dword(h, a) };
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
             return Ok(());
@@ -12697,6 +12752,79 @@ mod tests {
             // dwords: no wave operation is left.
             assert_eq!(l.nonuniform_handles, 1);
             assert!(!l.wave_ops);
+        }
+    }
+
+    #[test]
+    fn texture_use_marks_store_the_stamp_at_the_sampled_slot_and_validate() {
+        use crate::resource::tests::{WATERFALL_FETCHED_WAVE32, WATERFALL_PICKED_WAVE32};
+        use super::super::shader::TEST_TEXTURE_USE;
+        for words in [WATERFALL_FETCHED_WAVE32, WATERFALL_PICKED_WAVE32] {
+            let (layout, used) = texture_tables();
+            let plain = lower_wave(words, layout.clone(), used.clone(), false).unwrap();
+            // (Only this thread marks: the count grows by this lowering's marks.)
+            let before = super::super::texture_use_counts();
+            TEST_TEXTURE_USE.set(999_999);
+            let marked = lower_wave(words, layout, used, false);
+            TEST_TEXTURE_USE.set(0);
+            let marked = marked.unwrap();
+            let after = super::super::texture_use_counts();
+            // The marks: one shader more with marks, at least one mark.
+            assert!(after[0] > before[0] && after[1] > before[1], "no texture-use mark: {before:?} {after:?}");
+            assert_ne!(plain.dxil, marked.dxil);
+            // The program needs no root view more.
+            assert_eq!(plain.root_uavs, marked.root_uavs);
+            if let Ok(mut v) = super::super::validator::Validator::load(
+                super::super::validator::Validator::default_path().as_deref(),
+            ) {
+                let mut copy = marked.dxil.clone();
+                v.validate(&mut copy).expect("DXIL validation failed with texture-use marks");
+            }
+        }
+    }
+
+    #[test]
+    fn table_constant_buffers_read_raw_with_cbv_raw_and_validate() {
+        use super::super::shader::TEST_CBV_RAW;
+        // A UAV at the table's slot 0 and a constant buffer at slot 1: a
+        // dword of the constant buffer stored to the UAV.
+        let words = [
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202, // s_load_dwordx4 s[8:11], s[4:5], 0
+            0xFA00_0000,
+            0xF408_0302, // s_load_dwordx4 s[12:15], s[4:5], 0x20
+            0xFA00_0020,
+            0xF420_0406, // s_buffer_load_dword s16, s[12:15], null
+            0xFA00_0000,
+            0x7E00_0210, // v_mov_b32 v0, s16
+            0xE070_0000, // buffer_store_dword v0, off, s[8:11], 0
+            0x8002_0000,
+            S_ENDPGM,
+        ];
+        let entry = |kind, dwords_in| UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords: dwords_in,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        };
+        let constants = RootParam { sgprs: 4, ..root(RootType::Constants, 0, 0) };
+        let layout = || vec![constants, root(RootType::Table, 4, 1)];
+        let used = || vec![entry(ResourceType::Uav, 0), entry(ResourceType::Cbv, 8)];
+        let plain = lower_with(&words, layout(), used()).unwrap();
+        TEST_CBV_RAW.set(true);
+        let raw = lower_with(&words, layout(), used());
+        TEST_CBV_RAW.set(false);
+        let raw = raw.unwrap();
+        assert_ne!(plain.dxil, raw.dxil, "the constant buffer is read the same way");
+        if let Ok(mut v) = super::super::validator::Validator::load(
+            super::super::validator::Validator::default_path().as_deref(),
+        ) {
+            let mut copy = raw.dxil.clone();
+            v.validate(&mut copy).expect("DXIL validation failed with raw constant buffers");
         }
     }
 

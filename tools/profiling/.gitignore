@@ -1,0 +1,20 @@
+# Generated profiling data: never committed (large, and it can contain game content).
+/captures/*
+!/captures/README.md
+/exports/*
+!/exports/README.md
+
+# Portable third-party tools: fetched by scripts/Get-Tools.ps1, not redistributed.
+/RAMMap/*
+!/RAMMap/README.md
+/VMMap/*
+!/VMMap/README.md
+/ProcessExplorer/
+/PresentMon/
+/PerfView/
+
+*.etl
+*.rmp
+*.mmp
+*.wpix
+*.nsight-gfxcap

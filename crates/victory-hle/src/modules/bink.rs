@@ -158,7 +158,14 @@ unsafe extern "system" fn open_with_options(name_at: *const u8, options: *const 
     }
     // SAFETY: the library's record, which starts with these words.
     let words = unsafe { std::array::from_fn(|i| bink.add(i).read()) };
-    let since = BOUND.get().map_or(std::time::Duration::ZERO, |at| at.elapsed());
+    // From the first frame shown, if there was one (else from the binding):
+    // a slow device creation (20 s in run exp-bd-warm) does not use the
+    // window up.
+    let start = match (BOUND.get(), victory_gpu::queue::first_present()) {
+        (Some(&bound), Some(shown)) => Some(bound.max(shown)),
+        (bound, shown) => bound.copied().or(shown),
+    };
+    let since = start.map_or(std::time::Duration::ZERO, |at| at.elapsed());
     let Some(header) = Header::read(words) else {
         tracing::warn!(name, ?words, "a video opened whose record does not read as one: left as it is");
         return bink;

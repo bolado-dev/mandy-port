@@ -12,7 +12,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
@@ -93,6 +93,9 @@ struct PadState {
     right_y: f32,
 }
 
+/// The host has caught the mouse: the title's window hides the pointer.
+pub(crate) static MOUSE_CAUGHT: AtomicBool = AtomicBool::new(false);
+
 /// One key held down: scan code (0xE0xx when extended), character, key.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -113,10 +116,64 @@ trait Source: Send {
     fn keys(&mut self) -> Vec<KeyState>;
     /// Motor speeds: low frequency (left), high frequency (right).
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
+    /// The mouse as the stand-in pad's right stick and triggers; at rest
+    /// unless the host has caught it.
+    fn mouse(&mut self) -> Mouse {
+        Mouse::default()
+    }
 }
 
-fn fallback(keys: &[KeyState]) -> PadState {
-    let on = |vk: u8| {
+/// What the mouse adds to the stand-in pad.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Mouse {
+    x: f32,
+    y: f32,
+    left: bool,
+    right: bool,
+}
+
+/// Mouse travel still to be turned into right-stick time, in pixels. A stick
+/// sets a turning speed and a mouse a turned distance, and the title reads
+/// the stick once a frame (a frame can last 150 ms, the mouse is read every
+/// 8 ms): travel is kept as a debt and paid off while the stick leans.
+#[derive(Default)]
+struct Look {
+    x: f32,
+    y: f32,
+}
+
+impl Look {
+    /// Debt that leans the stick fully.
+    const FULL: f32 = 300.0;
+    /// Pixels a second a full lean pays (`VICTORY_MOUSE_SENS` divides it).
+    const RATE: f32 = 1500.0;
+    /// The least lean while any debt is left: titles ignore small ones.
+    const LEAST: f32 = 0.2;
+    /// Debt kept at most: the camera stops soon after the hand does.
+    const MOST: f32 = 600.0;
+
+    /// Adds `(dx, dy)` pixels of travel (down is positive) and takes `dt`
+    /// seconds of stick time; returns the stick (up is positive).
+    fn step(&mut self, dx: f32, dy: f32, dt: f32, sens: f32) -> (f32, f32) {
+        self.x += dx;
+        self.y += dy;
+        let mut left = self.x.hypot(self.y);
+        if left < 1.0 {
+            *self = Self::default();
+            return (0.0, 0.0);
+        }
+        let (ux, uy) = (self.x / left, self.y / left);
+        left = left.min(Self::MOST);
+        let lean = (left / Self::FULL).min(1.0);
+        left -= (lean * Self::RATE / sens.max(0.05) * dt).min(left);
+        (self.x, self.y) = (ux * left, uy * left);
+        let lean = Self::LEAST + (1.0 - Self::LEAST) * lean;
+        (ux * lean, -uy * lean)
+    }
+}
+
+fn fallback(keys: &[KeyState], mouse: Mouse) -> PadState {
+    let on = |vk: u8| -> f32 {
         if keys.iter().any(|k| k.virtual_key == vk) {
             1.0
         } else {
@@ -128,12 +185,12 @@ fn fallback(keys: &[KeyState]) -> PadState {
             .iter()
             .filter(|(vk, _)| on(*vk) != 0.0)
             .fold(0, |all, (_, bit)| all | bit),
-        left_trigger: on(b'Z'),
-        right_trigger: on(b'C'),
+        left_trigger: on(b'Z').max(f32::from(u8::from(mouse.right))),
+        right_trigger: on(b'C').max(f32::from(u8::from(mouse.left))),
         left_x: on(b'D') - on(b'A'),
         left_y: on(b'W') - on(b'S'),
-        right_x: on(b'L') - on(b'J'),
-        right_y: on(b'I') - on(b'K'),
+        right_x: (on(b'L') - on(b'J') + mouse.x).clamp(-1.0, 1.0),
+        right_y: (on(b'I') - on(b'K') + mouse.y).clamp(-1.0, 1.0),
     }
 }
 
@@ -401,12 +458,12 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
-        let (pads, keys) = {
+        let (pads, keys, mouse) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
-            (pads, source.keys())
+            (pads, source.keys(), source.mouse())
         };
-        let events = self.state().poll(&self.devices, pads, keys);
+        let events = self.state().poll(&self.devices, pads, keys, mouse);
         self.deliver(events);
     }
 
@@ -451,6 +508,7 @@ impl State {
         devices: &[Device; DEVICES],
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
+        mouse: Mouse,
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
@@ -458,7 +516,7 @@ impl State {
         for (slot, pad) in pads.into_iter().enumerate() {
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        let fallback = (!any_pad).then(|| Value::Pad(fallback(&keys)));
+        let fallback = (!any_pad).then(|| Value::Pad(fallback(&keys, mouse)));
         self.update(devices, FALLBACK, fallback, now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
@@ -1074,7 +1132,7 @@ mod host {
 
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW,
+        GetAsyncKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, VK_F1, VK_LBUTTON, VK_RBUTTON,
     };
     use windows_sys::Win32::UI::Input::XboxController::{
         XINPUT_GAMEPAD, XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_BACK,
@@ -1085,8 +1143,10 @@ mod host {
         XInputSetState,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetWindowThreadProcessId,
+        ClipCursor, GetCursorPos, GetForegroundWindow, GetWindowInfo, GetWindowThreadProcessId,
+        SetCursorPos, WINDOWINFO,
     };
+    use windows_sys::Win32::Foundation::{POINT, RECT};
 
     use super::*;
 
@@ -1130,6 +1190,25 @@ mod host {
     #[derive(Default)]
     pub(super) struct Host {
         empty_until: [Option<Instant>; PADS],
+        look: Look,
+        /// When the mouse was last read while caught.
+        caught: Option<Instant>,
+        /// F1 and the left button at the last read, for their edges.
+        f1: bool,
+        click: bool,
+        /// The click that caught the mouse is still held: not a shot.
+        catching: bool,
+    }
+
+    impl Host {
+        fn let_go(&mut self) {
+            if self.caught.take().is_some() {
+                // SAFETY: lifts our own clip.
+                unsafe { ClipCursor(std::ptr::null()) };
+                super::MOUSE_CAUGHT.store(false, Ordering::Relaxed);
+            }
+            self.look = Look::default();
+        }
     }
 
     impl Source for Host {
@@ -1162,6 +1241,10 @@ mod host {
         }
 
         fn keys(&mut self) -> Vec<KeyState> {
+            // The F1 settings menu takes the keyboard while it is shown.
+            if victory_gpu::SETTINGS_MENU_OPEN.load(Ordering::Relaxed) {
+                return Vec::new();
+            }
             #[cfg(feature = "diagnostics")]
             let mut down = scripted();
             #[cfg(not(feature = "diagnostics"))]
@@ -1169,8 +1252,10 @@ mod host {
             if focused() {
                 // Left/right modifier keys only, as devices report them; no
                 // mouse buttons (below 0x08).
+                // F1 and F3 are ours (the settings menu, the frame-rate
+                // box), never the title's.
                 let held: Vec<u8> = (0x08..=0xFE_u8)
-                    .filter(|vk| !(0x10..=0x12).contains(vk) && !down.contains(vk))
+                    .filter(|vk| !(0x10..=0x12).contains(vk) && !matches!(vk, 0x70 | 0x72) && !down.contains(vk))
                     // SAFETY: plain queries.
                     .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
                     .collect();
@@ -1186,6 +1271,96 @@ mod host {
                     ..Default::default()
                 })
                 .collect()
+        }
+
+        /// A click in the window catches the mouse (kept at the window's
+        /// centre, hidden); F1 or leaving the window lets it go. Caught, it
+        /// moves the right stick; the left button is the right trigger and
+        /// the right button the left one. `VICTORY_MOUSE=0` turns it off,
+        /// `VICTORY_MOUSE_SENS` scales it (1 by default).
+        fn mouse(&mut self) -> Mouse {
+            static SENS: LazyLock<Option<f32>> = LazyLock::new(|| {
+                if std::env::var("VICTORY_MOUSE").is_ok_and(|v| v.trim() == "0") {
+                    return None;
+                }
+                let sens = std::env::var("VICTORY_MOUSE_SENS").ok();
+                Some(sens.and_then(|v| v.trim().parse().ok()).unwrap_or(1.0))
+            });
+            let Some(sens) = *SENS else {
+                return Mouse::default();
+            };
+            if !focused() {
+                self.let_go();
+                (self.f1, self.click) = (false, false);
+                return Mouse::default();
+            }
+            // The F1 settings menu shown: the mouse is free and the title
+            // sees none of it.
+            if victory_gpu::SETTINGS_MENU_OPEN.load(Ordering::Relaxed) {
+                self.let_go();
+                // SAFETY: plain queries.
+                let down = |vk: u16| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0;
+                (self.f1, self.click) = (down(VK_F1), down(VK_LBUTTON));
+                return Mouse::default();
+            }
+            // SAFETY: plain queries.
+            let down = |vk: u16| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0;
+            let (f1, click, aim) = (down(VK_F1), down(VK_LBUTTON), down(VK_RBUTTON));
+            let (f1_pressed, clicked) = (f1 && !self.f1, click && !self.click);
+            (self.f1, self.click) = (f1, click);
+            let mut info = WINDOWINFO {
+                cbSize: size_of::<WINDOWINFO>() as u32,
+                ..Default::default()
+            };
+            let mut at = POINT::default();
+            // SAFETY: room for both; the foreground window is ours.
+            let known = unsafe {
+                GetWindowInfo(GetForegroundWindow(), &mut info) != 0 && GetCursorPos(&mut at) != 0
+            };
+            let area: RECT = info.rcClient;
+            if !known || area.right - area.left < 16 || area.bottom - area.top < 16 {
+                self.let_go();
+                return Mouse::default();
+            }
+            let centre = POINT {
+                x: (area.left + area.right) / 2,
+                y: (area.top + area.bottom) / 2,
+            };
+            let now = Instant::now();
+            let Some(last) = self.caught else {
+                let inside = (area.left..area.right).contains(&at.x)
+                    && (area.top..area.bottom).contains(&at.y);
+                if clicked && inside {
+                    // SAFETY: a clip to our own window, lifted in `let_go`.
+                    unsafe {
+                        ClipCursor(&area);
+                        SetCursorPos(centre.x, centre.y);
+                    }
+                    self.caught = Some(now);
+                    self.catching = true;
+                    super::MOUSE_CAUGHT.store(true, Ordering::Relaxed);
+                }
+                return Mouse::default();
+            };
+            if f1_pressed {
+                self.let_go();
+                return Mouse::default();
+            }
+            self.caught = Some(now);
+            self.catching &= click;
+            let (dx, dy) = ((at.x - centre.x) as f32, (at.y - centre.y) as f32);
+            if (dx, dy) != (0.0, 0.0) {
+                // SAFETY: back to the centre of our own window.
+                unsafe { SetCursorPos(centre.x, centre.y) };
+            }
+            let dt = (now - last).as_secs_f32().min(0.1);
+            let (x, y) = self.look.step(dx, dy, dt, sens);
+            Mouse {
+                x,
+                y,
+                left: click && !self.catching,
+                right: aim,
+            }
         }
 
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
@@ -1229,7 +1404,11 @@ mod host {
             });
             (Instant::now(), keys.collect())
         });
-        let (start, keys) = &*SCRIPT;
+        let (polled, keys) = &*SCRIPT;
+        // From the first frame shown (else from the first asking): a device
+        // made slowly (20 s in run exp-bd-warm) used the keys up before the
+        // title could see them, and it stayed at its menu.
+        let start = victory_gpu::queue::first_present().map_or(*polled, |shown| shown.max(*polled));
         let now = start.elapsed();
         keys.iter()
             .filter(|&&(at, _)| (at..at + Duration::from_millis(200)).contains(&now))
@@ -1485,6 +1664,30 @@ mod tests {
         let rest = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
         assert_eq!(pad(rest), PadState::default());
         release(rest);
+    }
+
+    #[test]
+    fn mouse_travel_becomes_stick_time_and_runs_out() {
+        let mut look = Look::default();
+        // A flick to the right and down: the stick leans right and down.
+        let (x, y) = look.step(400.0, 100.0, 0.008, 1.0);
+        assert!(x > 0.9 && y < -0.2, "{x} {y}");
+        // Still leaning a frame of the title later, hand at rest...
+        let mut stick = (0.0, 0.0);
+        for _ in 0..18 {
+            stick = look.step(0.0, 0.0, 0.008, 1.0);
+        }
+        assert!(stick.0 >= Look::LEAST * 0.9, "{stick:?}");
+        // ...and at rest within two seconds.
+        for _ in 0..250 {
+            stick = look.step(0.0, 0.0, 0.008, 1.0);
+        }
+        assert_eq!(stick, (0.0, 0.0));
+        // The mouse adds to the keys' stick and its buttons pull triggers.
+        let mouse = Mouse { x: 0.5, y: -2.0, left: true, right: false };
+        let pad = fallback(&[], mouse);
+        assert_eq!((pad.right_x, pad.right_y), (0.5, -1.0));
+        assert_eq!((pad.left_trigger, pad.right_trigger), (0.0, 1.0));
     }
 
     #[test]

@@ -419,6 +419,7 @@ impl Second {
             };
             match (made, buffer) {
                 (Ok(()), Some(buffer)) => {
+                    crate::valog::note("landing", &buffer, size, std::panic::Location::caller());
                     let wide: Vec<u16> = "victory landing buffer (title bytes on their way up)".encode_utf16().chain([0]).collect();
                     // SAFETY: a live buffer and a terminated string.
                     let _ = unsafe { buffer.SetName(windows::core::PCWSTR(wide.as_ptr())) };
@@ -503,6 +504,34 @@ impl Second {
             self.held[2].fetch_add(standing.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
     }
+}
+
+impl Lane {
+    /// For the freeze watchdog: jobs sent (unless another thread holds the
+    /// lane) and the last the card finished.
+    fn state_line(&self, name: &str) -> String {
+        let sent = self.state.try_lock().map(|s| s.sent.to_string()).unwrap_or_else(|_| "? (its lock is held)".into());
+        // SAFETY: a plain query.
+        let done = unsafe { self.fence.GetCompletedValue() };
+        format!("lane {name}: jobs sent {sent}, finished by the card {done}")
+    }
+}
+
+/// For the freeze watchdog (`crate::freeze`): the lanes' jobs sent and
+/// finished, the direct queue's waits for the up lane (made, reached by the
+/// card), the numbered sends of title bytes the card has finished.
+pub(crate) fn freeze_state() -> String {
+    let Some(second) = (if bits() == 0 { None } else { second() }) else {
+        return "copy queues: none (VICTORY_QUEUE2 off)".into();
+    };
+    let holds = second.holds.try_lock().map(|h| h.0.to_string()).unwrap_or_else(|_| "? (its lock is held)".into());
+    // SAFETY: plain queries.
+    let (reached, order) = unsafe { (second.reached.GetCompletedValue(), second.order.GetCompletedValue()) };
+    format!(
+        "copy queues: {}; {}; direct queue's waits for the up lane: {holds} made, the card reached {reached}; numbered sends of title bytes finished {order}",
+        second.down.state_line("down"),
+        second.up.state_line("up"),
+    )
 }
 
 /// The copy queues, made at the first ask if [`bits`] says so; `None` when

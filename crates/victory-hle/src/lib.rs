@@ -19,6 +19,10 @@ pub mod runtime;
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
 pub use victory_gpu::console;
+#[cfg(windows)]
+pub use victory_gpu::menu;
+#[cfg(windows)]
+pub use victory_gpu::streamline;
 
 use victory_loader::{ImportResolver, Provenance, Resolution};
 use victory_pe::ImportSymbol;

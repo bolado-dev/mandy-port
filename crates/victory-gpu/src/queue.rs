@@ -181,6 +181,15 @@ fn forces() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WAIT_FORCE").is_none_or(|v| v != "0"))
 }
 
+/// Whether a present is sent behind everything submitted before it, so the
+/// textures' states then are those the submissions left (frame generation
+/// tags depth and motion vectors in them, `crate::streamline`): what
+/// [`forces`] makes so, the queues' held work run first.
+#[cfg(windows)]
+pub(crate) fn presents_in_order() -> bool {
+    forces()
+}
+
 /// A submission to a queue whose lists are cut at their waits ([`cuts`]).
 /// The lists before the first one that waits run at once if the queue
 /// holds nothing; the rest goes behind what the queue holds, part by part
@@ -1119,6 +1128,13 @@ extern "system" fn release(this: This) -> u32 {
 extern "system" fn execute(this: This, count: u32, lists: *const This) {
     #[cfg(windows)]
     let started = std::time::Instant::now();
+    // Lists whose calls are written down (`VICTORY_THIN=1`): all of them
+    // translated first; from here on all is as without.
+    #[cfg(windows)]
+    if !lists.is_null() {
+        // SAFETY: the title passes `count` lists.
+        crate::list::thin_join(unsafe { std::slice::from_raw_parts(lists, count as usize) });
+    }
     execute_now(this, count, lists);
     #[cfg(windows)]
     {
@@ -1608,6 +1624,17 @@ fn system_timestamp() -> u64 {
 /// Frames presented so far.
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 
+/// When the first frame was presented.
+static FIRST_PRESENT: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// When the first frame was presented, if one was: the start the runtime's
+/// clocks for the title's start-up count from (scripted keys, start-up
+/// videos), so that a slow device creation (20 s in run exp-bd-warm, the
+/// driver's) does not use their time up.
+pub fn first_present() -> Option<std::time::Instant> {
+    FIRST_PRESENT.get().copied()
+}
+
 /// Frames presented so far, in every build (the flights' places in their
 /// frame, `crate::host`).
 #[cfg(windows)]
@@ -1698,6 +1725,11 @@ fn present_title(planes: u32, plane_parameters: *const Plane) -> HRESULT {
 fn present_now(shown: &Shown) {
     let resource = shown.base;
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    if frame == 1 {
+        FIRST_PRESENT.get_or_init(std::time::Instant::now);
+    }
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::freeze::presented();
     if frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();
         #[cfg(windows)]

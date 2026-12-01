@@ -30,10 +30,14 @@ mod shot;
 pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
+#[cfg(windows)]
+mod cycle;
 pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
 mod drvwatch;
+#[cfg(windows)]
+mod font;
 #[cfg(windows)]
 mod fpsbox;
 #[cfg(windows)]
@@ -41,11 +45,23 @@ mod stats;
 #[cfg(windows)]
 mod spread;
 #[cfg(windows)]
+mod substats;
+mod plane;
+#[cfg(windows)]
 mod draw;
+#[cfg(windows)]
+mod eimerge;
 pub mod dxgi;
+#[cfg(windows)]
+mod external;
 #[cfg(windows)]
 mod fastcopy;
 pub mod fence;
+mod fasthash;
+#[cfg(windows)]
+mod gpu_ro;
+#[cfg(windows)]
+mod wc;
 pub mod frame;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod heap_pass;
@@ -60,7 +76,11 @@ mod indirect;
 #[cfg(windows)]
 mod inplace;
 pub mod list;
+#[cfg(windows)]
+mod listprof;
 pub mod object;
+#[cfg(windows)]
+mod own;
 pub mod pipeline;
 #[cfg(windows)]
 mod plaincopy;
@@ -68,6 +88,8 @@ mod plaincopy;
 mod primitive;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod profile;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod freeze;
 pub mod query;
 pub mod queue;
 #[cfg(windows)]
@@ -83,22 +105,57 @@ mod memory;
 #[cfg(windows)]
 mod shadow;
 #[cfg(windows)]
+mod tablecache;
+#[cfg(windows)]
+mod tabledirect;
+mod heapwindow;
+#[cfg(windows)]
 mod tiles;
 pub mod signature;
 #[cfg(windows)]
+pub mod menu;
+#[cfg(windows)]
+pub mod streamline;
+#[cfg(windows)]
+mod skip;
+#[cfg(windows)]
+mod tails;
+#[cfg(windows)]
+mod texchurn;
+#[cfg(windows)]
+mod texcheck;
+#[cfg(windows)]
+mod texuse;
+#[cfg(windows)]
 mod texture;
+#[cfg(windows)]
+mod valog;
 #[cfg(windows)]
 mod watch;
 #[cfg(windows)]
+mod quiet;
+#[cfg(windows)]
+pub use quiet::title_memory_touched;
+#[cfg(windows)]
 mod texback;
+#[cfg(windows)]
+pub mod zerocopy;
 
+#[cfg(windows)]
+pub use gpu_ro::{title_memory_gpu_readonly, title_memory_gpu_ro_freed, title_memory_gpu_writable};
+#[cfg(windows)]
+pub use wc::{set_title_image, title_memory_wc_freed, title_memory_write_combined};
 #[cfg(windows)]
 pub use host::on_failure;
 #[cfg(windows)]
-pub use inplace::{title_memory_freeing, title_memory_section, title_memory_view};
+pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_closed, title_memory_view};
 #[cfg(windows)]
 pub use watch::{
     guard_cache, kernel_will_write, title_memory_changed, title_memory_committed, title_memory_reading,
     title_memory_released, title_memory_remapped, title_memory_remapping, title_memory_written,
     title_placeholder_reserved,
 };
+
+/// The F1 settings menu (`menu`) is shown: the title is given no keyboard
+/// and no mouse (`victory_hle`'s input module reads it).
+pub static SETTINGS_MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

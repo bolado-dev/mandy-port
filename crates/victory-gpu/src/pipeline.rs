@@ -65,6 +65,16 @@ pub(crate) struct Shader {
     /// ([`crate::ambient`]), by its hash.
     #[cfg(windows)]
     pub(crate) ambient: Option<crate::ambient::Role>,
+    /// The passes it serves that `VICTORY_SKIP_PASSES` leaves out
+    /// ([`crate::skip`] classes among the levels on), and its entry name
+    /// then, for the log.
+    #[cfg(windows)]
+    skip: u8,
+    #[cfg(windows)]
+    skip_name: Option<Box<str>>,
+    /// Logged once left out.
+    #[cfg(windows)]
+    skip_logged: std::sync::atomic::AtomicBool,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
     /// Whether its code walks the ray-tracing structures, once looked at
@@ -116,10 +126,18 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
             let hash = full.to_hex()[..16].to_owned();
+            #[cfg(windows)]
+            let (skip, skip_name) = crate::skip::classify(&hash, bytes);
             Arc::new(Shader {
                 stage,
                 #[cfg(windows)]
                 ambient: crate::ambient::role(&hash),
+                #[cfg(windows)]
+                skip,
+                #[cfg(windows)]
+                skip_name,
+                #[cfg(windows)]
+                skip_logged: std::sync::atomic::AtomicBool::new(false),
                 hash,
                 container: bytes.to_vec(),
                 #[cfg(windows)]
@@ -387,6 +405,26 @@ pub(crate) fn has_ambient_role(this: This, role: crate::ambient::Role) -> bool {
     !this.is_null() && pipeline(this).shaders.iter().any(|s| s.ambient == Some(role))
 }
 
+/// The [`crate::skip`] classes of the title's pipeline `this` (0 for none).
+#[cfg(windows)]
+pub(crate) fn skip_classes(this: This) -> u8 {
+    if this.is_null() { 0 } else { pipeline(this).skip }
+}
+
+/// A draw or dispatch of pipeline `this` left out at `level`: its shaders
+/// of that level are logged the first time.
+#[cfg(windows)]
+pub(crate) fn skip_note(this: This, level: u8) {
+    if this.is_null() {
+        return;
+    }
+    for s in &pipeline(this).shaders {
+        if s.skip & level != 0 && !s.skip_logged.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            crate::skip::note_program(level, s.stage, &s.hash, s.skip_name.as_deref().unwrap_or("?"));
+        }
+    }
+}
+
 /// At a dispatch of a builder pipeline: whether the builder runs (see
 /// [`Builder`]).
 #[cfg(windows)]
@@ -464,6 +502,12 @@ struct Pipeline {
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
+    /// Its shaders' [`Shader::skip`] classes together.
+    #[cfg(windows)]
+    skip: u8,
+    /// One of its shaders is named in `VICTORY_LEAVE_OUT` ([`is_left_out`]).
+    #[cfg(windows)]
+    left_out: bool,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -473,6 +517,11 @@ const GRAPHICS_STAGES: [&str; 5] = ["vertex", "pixel", "domain", "hull", "geomet
 fn pipeline<'a>(this: This) -> &'a Pipeline {
     // SAFETY: the title passes one of our pipelines.
     unsafe { &*this.cast::<Pipeline>() }
+}
+
+/// Whether pipeline `this` (null: none) has a shader for which `f` holds.
+pub(crate) fn shaders_any(this: This, f: impl Fn(&Shader) -> bool) -> bool {
+    !this.is_null() && pipeline(this).shaders.iter().any(|s| f(s))
 }
 
 /// List method: logs each pipeline's shaders the first time a list binds
@@ -524,6 +573,48 @@ pub(crate) fn host_pipeline_for<'a>(this: This, bound: &host::TargetFormats) -> 
 #[cfg(windows)]
 pub(crate) fn making() -> u64 {
     make::waiting()
+}
+
+/// Shader hashes whose pipelines are left out in every build, release too
+/// (`VICTORY_LEAVE_OUT=<16 hex digits>[,..]`, foxhound's; empty by
+/// default; `VICTORY_SKIP_PIPELINES` does the same in diagnostics builds
+/// only). foxhound leaves out `02384a60fda6f2d0`
+/// (`CS_DefragHeap_ComputeRelocations`, the decal heap's defrag: 5.6-11.9 ms
+/// of their card a frame; ours does not translate it today, so it is dropped
+/// already) and `731a39171b568298` (the heat haze).
+#[cfg(windows)]
+fn leave_out() -> &'static [String] {
+    static HASHES: OnceLock<Vec<String>> = OnceLock::new();
+    HASHES.get_or_init(|| {
+        std::env::var("VICTORY_LEAVE_OUT")
+            .unwrap_or_default()
+            .split(',')
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+            .collect()
+    })
+}
+
+/// Whether one of `shaders` is named in `VICTORY_LEAVE_OUT` (once, when
+/// the pipeline is made).
+#[cfg(windows)]
+fn names_left_out(shaders: &[Arc<Shader>]) -> bool {
+    let hashes = leave_out();
+    let named = !hashes.is_empty() && shaders.iter().any(|s| hashes.contains(&s.hash));
+    if named {
+        tracing::info!(
+            shaders = ?shaders.iter().map(|s| s.hash.as_str()).collect::<Vec<_>>(),
+            "a pipeline named in VICTORY_LEAVE_OUT: its draws and dispatches are left out"
+        );
+    }
+    named
+}
+
+/// Whether the draws and dispatches of `this` are left out
+/// (`VICTORY_LEAVE_OUT`): one field read.
+#[cfg(windows)]
+pub(crate) fn is_left_out(this: This) -> bool {
+    !this.is_null() && pipeline(this).left_out
 }
 
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
@@ -630,7 +721,11 @@ fn hand_out(
     #[cfg(windows)]
     let host = Arc::new(make::Pending::new(shaders.clone(), graphics));
     #[cfg(windows)]
-    make::early(&host);
+    let left_out = names_left_out(&shaders);
+    #[cfg(windows)]
+    if !left_out {
+        make::early(&host);
+    }
     #[cfg(windows)]
     let builder = of_builder(&shaders);
     #[cfg(windows)]
@@ -647,6 +742,10 @@ fn hand_out(
         host,
         #[cfg(windows)]
         builder,
+        #[cfg(windows)]
+        skip: shaders.iter().fold(0, |c, s| c | s.skip),
+        #[cfg(windows)]
+        left_out,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });

@@ -183,6 +183,15 @@ extern "system" fn window_proc(
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_KEYMENU as usize {
         return 0;
     }
+    // No pointer over the picture while the mouse turns the camera.
+    if message == wm::WM_SETCURSOR
+        && lparam as u32 & 0xFFFF == wm::HTCLIENT
+        && super::gameinput::MOUSE_CAUGHT.load(Ordering::Relaxed)
+    {
+        // SAFETY: no pointer is a valid one.
+        unsafe { wm::SetCursor(std::ptr::null_mut()) };
+        return 1;
+    }
     // SAFETY: the procedure `hook` stored, called the way the system would.
     unsafe {
         let title = wm::GetPropW(hwnd, TITLE_PROC);

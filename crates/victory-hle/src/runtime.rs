@@ -10,6 +10,9 @@ static MAIN_IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 /// `GetModuleHandle(NULL)` and friends to return this, not our own exe.
 pub fn set_main_image(base: usize) {
     MAIN_IMAGE_BASE.store(base, Ordering::Release);
+    // For the GPU side's recognition of title readback buffers by return
+    // address (`VICTORY_WC_READBACK`).
+    victory_gpu::set_title_image(base);
 }
 
 pub fn main_image() -> Option<usize> {

@@ -418,7 +418,40 @@ fn big_blocks() -> String {
 
 /// The system's allocator with every block counted in [`OWN`] (two atomic
 /// additions per allocation and per release: diagnostics builds only).
+///
+/// `VICTORY_ALLOC_COUNT=0` (foxhound's #548 in spirit: their release build
+/// paid such counting, -4.8 ms on the submitting thread): nothing is
+/// counted, every call goes straight to the system's allocator. Our runs
+/// use diagnostics builds (keys, captures), so the counting is paid there
+/// by every thread, the title's allocations included, on one shared cache
+/// line. The memory line's "our own allocations" is meaningless then.
 struct Counting;
+
+/// 0 not read yet, 1 counting, 2 not counting ([`counting`]).
+static COUNTING: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Whether the allocator counts (`VICTORY_ALLOC_COUNT` other than `0`).
+/// Read with the system's call into a buffer on the stack: the allocator
+/// cannot allocate to read it.
+#[inline]
+fn counting() -> bool {
+    match COUNTING.load(Relaxed) {
+        1 => true,
+        2 => false,
+        _ => {
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn GetEnvironmentVariableA(name: *const u8, buffer: *mut u8, size: u32) -> u32;
+            }
+            let mut value = [0u8; 4];
+            // SAFETY: a nul-terminated name and a buffer of the size given.
+            let n = unsafe { GetEnvironmentVariableA(c"VICTORY_ALLOC_COUNT".as_ptr().cast(), value.as_mut_ptr(), 4) };
+            let off = n == 1 && value[0] == b'0';
+            COUNTING.store(if off { 2 } else { 1 }, Relaxed);
+            !off
+        }
+    }
+}
 
 // SAFETY: every call goes to the system's allocator unchanged; only
 // counters are kept beside it.
@@ -426,7 +459,7 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
         let at = unsafe { std::alloc::System.alloc(layout) };
-        if !at.is_null() {
+        if !at.is_null() && counting() {
             own(layout.size(), true);
             big(at, layout.size(), true);
         }
@@ -436,7 +469,7 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
     unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
         let at = unsafe { std::alloc::System.alloc_zeroed(layout) };
-        if !at.is_null() {
+        if !at.is_null() && counting() {
             own(layout.size(), true);
             big(at, layout.size(), true);
         }
@@ -444,8 +477,10 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
     }
 
     unsafe fn dealloc(&self, at: *mut u8, layout: std::alloc::Layout) {
-        own(layout.size(), false);
-        big(at, layout.size(), false);
+        if counting() {
+            own(layout.size(), false);
+            big(at, layout.size(), false);
+        }
         // SAFETY: the caller's contract, passed on.
         unsafe { std::alloc::System.dealloc(at, layout) };
     }
@@ -453,7 +488,7 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
     unsafe fn realloc(&self, at: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
         let moved = unsafe { std::alloc::System.realloc(at, layout, size) };
-        if !moved.is_null() {
+        if !moved.is_null() && counting() {
             own(layout.size(), false);
             own(size, true);
             big(at, layout.size(), false);
@@ -963,6 +998,9 @@ fn log_memory() {
         mb(crate::shadow::window_cover()),
         lists[3],
     );
+    // Texture churn, the eviction by age and the card's census
+    // (`VICTORY_TEXTURE_CHURN`, `VICTORY_TEXTURE_LRU`, `VICTORY_CARD_CENSUS`).
+    crate::texchurn::log();
 }
 
 /// Microseconds since the first call.
@@ -1250,6 +1288,10 @@ pub(crate) fn log(frames: f64) {
         mb(c[C::GpuWritesLeftOutBytes as usize]),
     );
     crate::draw::tables_line(frames);
+    crate::descriptor::host::bind_cache_line(frames);
+    #[cfg(windows)]
+    crate::list::thin_line(frames);
+    crate::shadow::lookup_line(frames);
     let [together, written, mapped] =
         [0, 1, 2].map(|n| crate::watch::ALIASES[n].load(std::sync::atomic::Ordering::Relaxed));
     tracing::info!(
@@ -1435,6 +1477,8 @@ pub(crate) fn log(frames: f64) {
         .map(|r| format!("thread {} {:.0} ms in {:.0} calls", r.0, r.1 as f64 / 1e6 / frames, r.2 as f64 / frames))
         .collect();
     tracing::info!("  list calls by thread: {} threads; {}", recorders.len(), busiest.join(", "));
+    // By method (`VICTORY_LIST_PROFILE=1`), against all threads' list calls.
+    crate::listprof::line(frames, recorders.iter().map(|r| r.1).sum());
     log_memory();
     let ranges = RANGES.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut ranges: Vec<_> = ranges.into_iter().flatten().collect();

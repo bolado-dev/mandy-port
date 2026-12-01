@@ -61,6 +61,56 @@ const PAGES_64K: u32 = PAGES_2M | PAGES_64K_BIT;
 /// adds GPU access bits (0x800-0x40000). Write-combining and uncached are
 /// dropped too: our GPU side reads this memory through the CPU.
 const HOST_PROTECTION: u32 = 0x1ff;
+/// The console's GPU page protection in `protect` (Xbox GDK `winnt.h`).
+/// Any read-only GPU bit and neither writable one: shaders cannot store
+/// there on the console (`VICTORY_GPU_RO_SKIP`, `victory_gpu::gpu_ro`).
+/// `PAGE_GRAPHICS_NOACCESS` (0x800) is left out: titles pass it with
+/// `PAGE_NOACCESS` on empty placeholder reservations before replacing
+/// parts of them.
+const PAGE_GRAPHICS_NOACCESS: u32 = 0x0000_0800;
+const PAGE_GRAPHICS_READONLY: u32 = 0x0000_1000;
+const PAGE_GRAPHICS_READWRITE: u32 = 0x0000_2000;
+const PAGE_GRAPHICS_EXECUTE: u32 = 0x0000_4000;
+const PAGE_GRAPHICS_EXECUTE_READ: u32 = 0x0000_8000;
+const PAGE_GRAPHICS_EXECUTE_READWRITE: u32 = 0x0001_0000;
+const PAGE_GRAPHICS_RO_MASK: u32 = PAGE_GRAPHICS_READONLY | PAGE_GRAPHICS_EXECUTE | PAGE_GRAPHICS_EXECUTE_READ;
+const PAGE_GRAPHICS_RW_MASK: u32 = PAGE_GRAPHICS_READWRITE | PAGE_GRAPHICS_EXECUTE_READWRITE;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GpuProtection {
+    ReadOnly,
+    Clear,
+    Keep,
+}
+
+fn classify_gpu_protection(asked: u32) -> GpuProtection {
+    if asked & PAGE_GRAPHICS_RO_MASK != 0 && asked & PAGE_GRAPHICS_RW_MASK == 0 {
+        GpuProtection::ReadOnly
+    } else if asked & PAGE_GRAPHICS_RW_MASK != 0 || asked & (PAGE_GRAPHICS_NOACCESS | PAGE_GRAPHICS_RO_MASK) == 0 {
+        // GPU-writable, or no GPU bits at all: a read-only note there
+        // would be stale.
+        GpuProtection::Clear
+    } else {
+        GpuProtection::Keep
+    }
+}
+
+/// Tells the GPU side the GPU protection the title asked for
+/// `[at, at + size)` (whole 4 KiB pages).
+fn note_gpu_protection(at: usize, size: usize, asked: u32) {
+    if at == 0 || size == 0 {
+        return;
+    }
+    let start = at & !0xfff;
+    let Some(end) = at.checked_add(size).and_then(|e| e.checked_next_multiple_of(0x1000)) else {
+        return;
+    };
+    match classify_gpu_protection(asked) {
+        GpuProtection::ReadOnly => victory_gpu::title_memory_gpu_readonly(start, end - start),
+        GpuProtection::Clear => victory_gpu::title_memory_gpu_writable(start, end - start),
+        GpuProtection::Keep => {}
+    }
+}
 /// XMem flags of memory both processors reach: all of ours.
 const GRAPHICS: u64 = 3;
 /// XMem flag bit of 32-bit graphics memory.
@@ -109,6 +159,12 @@ fn virtual_alloc(
     protect: u32,
     on_commit: impl FnOnce(usize, usize),
 ) -> *mut c_void {
+    // Inside a zero-copy pool (`zero_copy`): committed read-write already,
+    // and no host call can change the card's mapping; what the title asks
+    // there (a commit, a placeholder's part) is already so.
+    if !base.is_null() && victory_gpu::zerocopy::contains(base as usize, size) {
+        return base;
+    }
     let (lowest, highest) = address_range(flags);
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
@@ -119,6 +175,7 @@ fn virtual_alloc(
             0
         },
     };
+    let asked = protect;
     let mut protect = match protect & HOST_PROTECTION {
         0 => PAGE_NOACCESS,
         p => p,
@@ -131,7 +188,12 @@ fn virtual_alloc(
     let placeholder = kind & PAGES_64K == PAGES_64K && kind & MEM_COMMIT == 0;
     if placeholder {
         if kind & MEM_REPLACE_PLACEHOLDER != 0 {
-            // Part of a placeholder the title split: it stays one.
+            // Part of a placeholder the title split: it stays one. Its GPU
+            // protection is noted all the same (a placed buffer can span
+            // parts of differing GPU protection).
+            if !base.is_null() {
+                note_gpu_protection(base as usize, size, asked);
+            }
             return base;
         }
         protect = PAGE_NOACCESS;
@@ -153,6 +215,28 @@ fn virtual_alloc(
         if kind & MEM_RESERVE_PLACEHOLDER == 0 {
             kind |= MEM_WRITE_WATCH;
         }
+    }
+    // Zero copy (`VICTORY_ZERO_COPY=1`): a pool the GPU side puts in the
+    // card's memory, at the address the driver maps it at; nothing of the
+    // host's is allocated (`victory_gpu::zerocopy`).
+    let ask = if constrained { ask_of(size, kind, flags, &requirements, placeholder) } else { None };
+    if constrained && flags & ADDRESS_32BIT != 0 && size >= 64 << 20 {
+        tracing::info!(
+            size_mb = size >> 20,
+            kind = format_args!("{kind:#x}"),
+            flags = format_args!("{flags:#x}"),
+            placeholder,
+            told = ?ask.map(|a| (a.commit, a.flags & 0xfff)),
+            "a big 32-bit reservation (the 32-bit heap?), as told to the GPU side's pools"
+        );
+    }
+    if let Some(ask) = ask
+        && let Some(at) = zero_copy(ask)
+    {
+        victory_gpu::zerocopy::title_region(&ask, at as u64);
+        victory_gpu::zerocopy::title_alloc(at as u64, size as u64, &format!("XMemVirtualAlloc flags {flags:#x}"));
+        on_commit(at as usize, size);
+        return at;
     }
     // SAFETY: the title's own arguments, cleaned of console bits; the
     // parameter points at `requirements`, which outlives the call.
@@ -180,6 +264,19 @@ fn virtual_alloc(
             "XMemVirtualAlloc"
         );
     }
+    // For the GPU side's count of copies by title region.
+    if size >= 4 << 20 && !at.is_null() && (base.is_null() || kind & MEM_RESERVE != 0) {
+        victory_gpu::zerocopy::title_alloc(at as u64, size as u64, &format!("XMemVirtualAlloc flags {flags:#x}"));
+    }
+    if let Some(ask) = ask
+        && !at.is_null()
+    {
+        victory_gpu::zerocopy::title_region(&ask, at as u64);
+    }
+    // `VICTORY_RESERVE_QUIET`: a call naming an address may commit there.
+    if !base.is_null() && !at.is_null() {
+        victory_gpu::title_memory_touched(base as usize, size);
+    }
     if victory_gpu::guard_cache() {
         // What the GPU side's guards keep of a placeholder's holes is
         // exact only while every change there is told
@@ -191,6 +288,18 @@ fn virtual_alloc(
             victory_gpu::title_placeholder_reserved(at as usize, size);
         }
     }
+    // Write-combined (0x400): memory the title's CPU writes and does not
+    // read (`VICTORY_WC_NO_BACK`, `victory_gpu::wc`).
+    if !at.is_null() && asked & 0x400 != 0 {
+        victory_gpu::title_memory_write_combined(at as usize, size);
+    }
+    if !at.is_null() {
+        // A fresh reservation forgets older read-only notes first.
+        if kind & MEM_RESERVE != 0 {
+            note_gpu_protection(at as usize, size, 0);
+        }
+        note_gpu_protection(at as usize, size, asked);
+    }
     // Memory committed for the title: the GPU side's notes that blocks there
     // are uncommitted go (`VICTORY_ABSENT_ONCE`).
     if !at.is_null() && kind & MEM_COMMIT != 0 {
@@ -200,6 +309,44 @@ fn virtual_alloc(
         on_commit(start as usize, size);
     }
     at
+}
+
+/// What the GPU side's zero copy is told of an allocation at an address of
+/// our choice: committed at once or a placeholder of 64 KiB pages (else
+/// nothing).
+fn ask_of(
+    size: usize,
+    kind: u32,
+    flags: u64,
+    requirements: &MEM_ADDRESS_REQUIREMENTS,
+    placeholder: bool,
+) -> Option<victory_gpu::zerocopy::Ask> {
+    let commit = !placeholder && kind & MEM_COMMIT != 0;
+    // A plain reservation (neither committed nor of 64 KiB pages) is told as
+    // one not committed: the 32-bit heap (#8) never matched as a placeholder
+    // (`VICTORY_ZERO_COPY_POOLS=heap32` never took it).
+    let reserved = kind & MEM_RESERVE != 0;
+    (placeholder || commit || reserved).then(|| victory_gpu::zerocopy::Ask {
+        size: size as u64,
+        flags,
+        commit,
+        lowest: requirements.LowestStartingAddress as u64,
+        highest: requirements.HighestEndingAddress as u64,
+        align: requirements.Alignment as u64,
+    })
+}
+
+/// See [`virtual_alloc`]: the address of a pool the GPU side has put in the
+/// card's memory (`victory_gpu::zerocopy::alloc`), committed whole; `None`
+/// (always, unless `VICTORY_ZERO_COPY=1`) leaves the allocation to the host.
+/// A placeholder of 64 KiB pages taken so gets its physical pages by copy
+/// ([`zero_map`]).
+fn zero_copy(ask: victory_gpu::zerocopy::Ask) -> Option<*mut c_void> {
+    let (at, pool) = victory_gpu::zerocopy::alloc(ask)?;
+    if pool.physical() {
+        ZERO_PAGES.store(true, Ordering::Release);
+    }
+    Some(at as *mut c_void)
 }
 
 /// `MEMORY_BASIC_INFORMATION` (the console's first 0x30 bytes are the
@@ -290,6 +437,16 @@ fn hooks() -> [usize; 2] {
 /// The title's general allocator, for middleware too: its hook if it has
 /// one, else [`XMemAllocDefault`].
 pub extern "system" fn XMemAlloc(size: usize, attributes: u64) -> *mut c_void {
+    let at = xmem_alloc(size, attributes);
+    // For the GPU side's count of copies by title region.
+    if size >= 4 << 20 {
+        victory_gpu::zerocopy::title_alloc(at as u64, size as u64, &format!("XMemAlloc attributes {attributes:#x}"));
+    }
+    at
+}
+
+/// [`XMemAlloc`] itself: the title's routine, else ours.
+fn xmem_alloc(size: usize, attributes: u64) -> *mut c_void {
     match hooks()[0] {
         0 => XMemAllocDefault(size, attributes),
         hook => {
@@ -376,11 +533,14 @@ pub extern "system" fn XMemIsToolsMemAvailable() -> BOOL {
 }
 
 // Physical pages: on the console, 64 KiB frames a title maps into its own
-// reservations, at more than one address if it likes. Here each allocation
-// is a pagefile-backed section, its pages are 64 KiB slices of it, and a
+// reservations, at more than one address if it likes. Each allocation uses
+// pagefile-backed sections, its pages are 64 KiB slices of them, and a
 // mapping is a view of consecutive slices in place of a host placeholder.
 
 const PAGE: usize = 64 << 10;
+
+/// `VirtualFree`'s flag that joins adjacent placeholders (not in windows-sys).
+const MEM_COALESCE_PLACEHOLDERS: u32 = 0x1;
 
 struct Section {
     handle: HANDLE,
@@ -461,6 +621,19 @@ fn page_views() -> bool {
     *ON
 }
 
+/// Keep fewer views under each Windows section lock during remapping
+/// (RyanCase94, fork issue #1089; fxceless PR #1274, AnyXboxX #352).
+/// `VICTORY_SECTION_MB=2` caps a section at 2 MiB; unset or zero keeps one
+/// section per allocation.
+fn section_pages() -> usize {
+    static PAGES: LazyLock<usize> = LazyLock::new(|| {
+        let mb = std::env::var("VICTORY_SECTION_MB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+        tracing::info!(mb, "physical page allocations: sections of at most this many MiB (VICTORY_SECTION_MB; 0 one per allocation)");
+        if mb == 0 { usize::MAX } else { mb.saturating_mul((1 << 20) / PAGE) }
+    });
+    *PAGES
+}
+
 // SAFETY: a section handle may be used from any thread.
 unsafe impl Send for Section {}
 // SAFETY: as above.
@@ -476,6 +649,7 @@ impl Drop for Section {
             // of ours hold the section).
             unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: at as *mut c_void }) };
         }
+        victory_gpu::title_memory_section_closed(self.handle as usize);
         // SAFETY: our handle; views keep the section alive on their own.
         unsafe { CloseHandle(self.handle) };
     }
@@ -508,7 +682,28 @@ struct Physical {
     /// card reads them and has them filled afterwards by DirectStorage,
     /// which writes through views of our own.
     shown: HashMap<(usize, usize), Vec<usize>>,
+    /// Zero copy (`victory_gpu::zerocopy`): pages mapped into a pool in
+    /// the card's memory, by address. No view can show a section there, so
+    /// a page's bytes are copied in when it is mapped and out when it goes
+    /// ([`zero_map`]); its address is in `shown` as a view's would be.
+    zero: BTreeMap<usize, Slice>,
 }
+
+/// Whether a page mapped where a zero-copy pool shows it already takes its
+/// bytes from there instead of its section (`VICTORY_ZERO_COPY_ALIAS_LIVE=1`;
+/// off by default: with it on, 13280ad4, the title never reached the world).
+fn zero_alias_live() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_ZERO_COPY_ALIAS_LIVE").is_some_and(|v| v == "1"));
+    *ON
+}
+
+/// Whether a pool of physical pages is in the card's memory ([`zero_map`]).
+static ZERO_PAGES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Zero copy's pages: mapped, mapped while shown at another address too
+/// (that other address no longer sees what the title writes in the pool),
+/// pool pages the GPU's page mappings took, DirectStorage writes copied in,
+/// pages mapped from where the pool showed them already (not their section).
+static ZERO_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 static PHYSICAL: LazyLock<Mutex<Physical>> = LazyLock::new(|| {
     Mutex::new(Physical {
@@ -533,55 +728,62 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     }
     // SAFETY: checked non-null.
     let n = unsafe { *count };
-    let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
+    if n == 0 || n.checked_mul(PAGE).is_none() {
         return 0;
-    };
-    // A pagefile-backed section of `size` bytes, its pages committed when
-    // first mapped or written (`commit`): the title asks for 6.1
-    // GiB at once, which a busy host often cannot commit (error 1450).
-    // SAFETY: plain section creation.
-    let handle = unsafe {
-        CreateFileMappingW(
-            INVALID_HANDLE_VALUE,
-            std::ptr::null(),
-            // Under Wine a committed section is a sparse file, free until
-            // touched, and committing a reserved one page by page costs a
-            // wineserver request each that scans every range committed so
-            // far: commit it whole there.
-            PAGE_READWRITE | if on_wine() { SEC_COMMIT } else { SEC_RESERVE },
-            (size as u64 >> 32) as u32,
-            size as u32,
-            std::ptr::null(),
-        )
-    };
-    if handle.is_null() {
-        let error = std::io::Error::last_os_error();
-        tracing::warn!(n, %error, "XMemAllocatePhysicalPages failed");
+    }
+    let per = section_pages();
+    let committed = on_wine();
+    let mut sections = Vec::new();
+    if sections.try_reserve_exact(n.div_ceil(per)).is_err() {
         // SAFETY: checked non-null.
         unsafe { count.write(0) };
         return 0;
     }
+    for first in (0..n).step_by(per) {
+        let chunk = (n - first).min(per);
+        let size = chunk * PAGE;
+        // SAFETY: a pagefile-backed section. On Windows the pages are committed
+        // on first use. Wine backs a committed section with a sparse file.
+        let handle = unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE | if committed { SEC_COMMIT } else { SEC_RESERVE },
+                (size as u64 >> 32) as u32,
+                size as u32,
+                std::ptr::null(),
+            )
+        };
+        if handle.is_null() {
+            let error = std::io::Error::last_os_error();
+            tracing::warn!(n, %error, "XMemAllocatePhysicalPages failed");
+            // SAFETY: checked non-null. Earlier sections close on drop.
+            unsafe { count.write(0) };
+            return 0;
+        }
+        sections.push((first, chunk, Arc::new(Section::new(handle, size))));
+    }
     tracing::debug!(
         n,
+        sections = sections.len(),
         flags = format_args!("{flags:#x}"),
         "XMemAllocatePhysicalPages"
     );
     // For the GPU side's in-place census: only a committed section can be
     // opened as a host heap.
-    victory_gpu::title_memory_section(handle as usize, size as u64, on_wine());
-    let section = Arc::new(Section::new(handle, size));
+    for (_, chunk, section) in &sections {
+        victory_gpu::title_memory_section(section.handle as usize, (chunk * PAGE) as u64, committed);
+    }
     let mut physical = physical();
     let first = physical.next_page;
     physical.next_page += n * FRAMES;
-    for index in 0..n {
-        let slice = Slice {
-            section: section.clone(),
-            index,
-        };
-        let number = first + index * FRAMES;
-        physical.pages.insert(number, slice);
-        // SAFETY: the title passes room for `n` page numbers.
-        unsafe { pages.add(index).write(number) };
+    for (offset, chunk, section) in sections {
+        for index in 0..chunk {
+            let number = first + (offset + index) * FRAMES;
+            physical.pages.insert(number, Slice { section: section.clone(), index });
+            // SAFETY: the title passes room for `n` page numbers.
+            unsafe { pages.add(offset + index).write(number) };
+        }
     }
     1
 }
@@ -728,8 +930,8 @@ impl PageWindow {
 }
 
 /// A window on bytes `[offset, offset + len)` of `pages` when they are
-/// consecutive pages of one allocation (how titles usually hand them out);
-/// `None` otherwise (pages of several allocations, out of order, or
+/// consecutive pages of one section (an allocation may have several);
+/// `None` otherwise (pages of several sections, out of order, or
 /// unknown, or a host failure), which `write_physical` then handles or
 /// reports.
 pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<PageWindow> {
@@ -791,6 +993,9 @@ pub(crate) fn shown_at(pages: &[usize], offset: usize, len: usize) -> Vec<(usize
 /// the bytes are there, and without the page table's lock ([`shown_at`]
 /// takes and leaves it).
 pub(crate) fn pages_written(pages: &[usize], offset: usize, len: usize) {
+    if ZERO_PAGES.load(Ordering::Acquire) {
+        zero_written(pages, offset, len);
+    }
     for (at, bytes) in shown_at(pages, offset, len) {
         victory_gpu::title_memory_written(at, bytes, true);
     }
@@ -805,6 +1010,23 @@ pub extern "system" fn XMemMapPhysicalPages(
 ) -> *mut c_void {
     let base = address as usize;
     let mut physical = physical();
+    REMAP_STATS[0].fetch_add(1, Ordering::Relaxed);
+    REMAP_STATS[1].fetch_add(n as u64, Ordering::Relaxed);
+    if ZERO_PAGES.load(Ordering::Acquire) && victory_gpu::zerocopy::contains(base, n * PAGE) {
+        return zero_map(&mut physical, base, n, pages);
+    }
+    if !pages.is_null() && n > 0 {
+        // SAFETY: the title passes `n` page numbers.
+        let asked = unsafe { std::slice::from_raw_parts(pages, n) };
+        if shows_already(&physical, base, asked) {
+            REMAP_STATS[2].fetch_add(1, Ordering::Relaxed);
+            if remap_same() {
+                remap_line();
+                return address;
+            }
+        }
+    }
+    remap_line();
     // Until the pages are mapped again: `unmap` takes whole views away and
     // maps what stays of them again, and a mapped view is a reservation
     // until it is committed. A read of title memory in place must not fall
@@ -840,6 +1062,217 @@ pub extern "system" fn XMemMapPhysicalPages(
     address
 }
 
+/// [`XMemMapPhysicalPages`] into a zero-copy pool (`Physical::zero`): the
+/// pages that were there are copied out to their sections, then the new
+/// ones' bytes copied in. The pool's memory is the card's: copying out
+/// reads write-combined memory (slow, ~64 KiB at a time), so this suits a
+/// pool whose pages are mapped once, as the title's pool of 64 KiB blocks
+/// is (fully mapped in its first seconds, re\R2-memoria.md).
+fn zero_map(physical: &mut Physical, base: usize, n: usize, pages: *const usize) -> *mut c_void {
+    zero_unmap(physical, base, n * PAGE);
+    if pages.is_null() || n == 0 {
+        return base as *mut c_void;
+    }
+    // SAFETY: the title passes `n` page numbers.
+    let pages = unsafe { std::slice::from_raw_parts(pages, n) };
+    for (k, page) in pages.iter().enumerate() {
+        let at = base + k * PAGE;
+        let Some(slice) = physical.pages.get(page).cloned() else {
+            tracing::warn!(page, "XMemMapPhysicalPages (zero copy): unknown page");
+            return std::ptr::null_mut();
+        };
+        // The page's bytes: with `zero_alias_live`, where the pool shows it
+        // already, if it does (the
+        // title maps one page at two of the pool's addresses: run zc-pool2,
+        // 'pool page 0xff95300000 also shown at [0xffd4570000 (in the
+        // pool)]'), since its section is behind what the title wrote there
+        // since; else its section.
+        let live = zero_alias_live()
+            .then(|| physical.shown.get(&slice.key(0)))
+            .flatten()
+            .and_then(|shown| shown.iter().copied().find(|a| *a != at && physical.zero.contains_key(a)));
+        if let Some(from) = live {
+            // SAFETY: two pages of the pool, both mapped; reading the card's
+            // memory is slow (write-combined), 64 KiB once.
+            unsafe { std::ptr::copy_nonoverlapping(from as *const u8, at as *mut u8, PAGE) };
+            ZERO_STATS[4].fetch_add(1, Ordering::Relaxed);
+        } else {
+            let Some(mut view) = View::map(&slice, 1) else {
+                tracing::warn!(page, "XMemMapPhysicalPages (zero copy): the page's section could not be read");
+                return std::ptr::null_mut();
+            };
+            // SAFETY: a page of the pool, committed and read-write, the
+            // title's to map into.
+            unsafe { std::ptr::copy_nonoverlapping(view.bytes().as_ptr(), at as *mut u8, PAGE) };
+        }
+        let shown = physical.shown.entry(slice.key(0)).or_default();
+        if !shown.is_empty() {
+            note_zero_alias(at, shown);
+        }
+        shown.push(at);
+        physical.zero.insert(at, slice);
+        ZERO_STATS[0].fetch_add(1, Ordering::Relaxed);
+    }
+    victory_gpu::title_memory_written(base, n * PAGE, true);
+    base as *mut c_void
+}
+
+/// A page of a zero-copy pool is shown at another address too: what the
+/// title writes through one does not reach the other (counted; said now
+/// and again).
+fn note_zero_alias(at: usize, others: &[usize]) {
+    let n = ZERO_STATS[1].fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 8 || n.is_multiple_of(4096) {
+        // Where else: inside the pool too (the title moved a page without
+        // unmapping it) or another region (which, by its address).
+        let pool = |a: usize| victory_gpu::zerocopy::contains(a, PAGE);
+        let where_: Vec<String> = others.iter().take(4).map(|&o| format!("{o:#x}{}", if pool(o) { " (in the pool)" } else { "" })).collect();
+        tracing::warn!("zero copy: pool page {at:#x} also shown at [{}]{}", where_.join(", "), if others.is_empty() { "the GPU's page mappings" } else { "" });
+    }
+    if n == 1 || n.is_multiple_of(256) {
+        tracing::warn!(
+            "zero copy: {n} pages of the pool in the card's memory are shown at another address too (that address does not see the pool's later writes); so far {} pages mapped into the pool, {} taken by the GPU's page mappings, {} DirectStorage writes copied in, {} mapped from the pool's other address (their bytes as they were then; later writes through one address do not reach the other) (VICTORY_ZERO_COPY_POOLS=heap32 keeps the pool out)",
+            ZERO_STATS[0].load(Ordering::Relaxed),
+            ZERO_STATS[2].load(Ordering::Relaxed),
+            ZERO_STATS[3].load(Ordering::Relaxed),
+            ZERO_STATS[4].load(Ordering::Relaxed),
+        );
+    }
+}
+
+/// The pages of a zero-copy pool in `[base, base + len)` go: their bytes are
+/// copied out to their sections, where the title may map them again.
+fn zero_unmap(physical: &mut Physical, base: usize, len: usize) {
+    let gone: Vec<usize> = physical.zero.range(base..base + len).map(|(&at, _)| at).collect();
+    for at in gone {
+        let Some(slice) = physical.zero.remove(&at) else { continue };
+        let key = slice.key(0);
+        if let Some(addresses) = physical.shown.get_mut(&key) {
+            addresses.retain(|&a| a != at);
+            if addresses.is_empty() {
+                physical.shown.remove(&key);
+            }
+        }
+        if let Some(mut view) = View::map(&slice, 1) {
+            // SAFETY: a page of the pool, mapped until now.
+            unsafe { std::ptr::copy_nonoverlapping(at as *const u8, view.bytes().as_mut_ptr(), PAGE) };
+        } else {
+            tracing::warn!(address = format_args!("{at:#x}"), "zero copy: a page's bytes could not go back to its section");
+        }
+    }
+}
+
+/// The slice a zero-copy pool shows at `at`, its bytes written back to the
+/// section first (the GPU's page mappings show the section, not the pool).
+fn zero_slice(physical: &Physical, at: usize) -> Option<Slice> {
+    let page = at & !(PAGE - 1);
+    let slice = physical.zero.get(&page)?.clone();
+    let mut view = View::map(&slice, 1)?;
+    // SAFETY: a page of the pool, mapped.
+    unsafe { std::ptr::copy_nonoverlapping(page as *const u8, view.bytes().as_mut_ptr(), PAGE) };
+    ZERO_STATS[2].fetch_add(1, Ordering::Relaxed);
+    note_zero_alias(page, &[]);
+    Some(slice)
+}
+
+/// DirectStorage wrote bytes `[offset, offset + len)` of `pages` through a
+/// view of ours: where a zero-copy pool shows them, they are copied in.
+fn zero_written(pages: &[usize], offset: usize, len: usize) {
+    let Some(end) = offset.checked_add(len) else { return };
+    let first = offset / PAGE;
+    let Some(touched) = pages.get(first..end.div_ceil(PAGE)) else { return };
+    let mut copies = Vec::new();
+    {
+        let physical = physical();
+        for (i, page) in touched.iter().enumerate() {
+            let Some(slice) = physical.pages.get(page) else { continue };
+            let Some(addresses) = physical.shown.get(&slice.key(0)) else { continue };
+            let lo = if i == 0 { offset % PAGE } else { 0 };
+            let hi = (end - (first + i) * PAGE).min(PAGE);
+            for &at in addresses.iter().filter(|at| physical.zero.contains_key(at)) {
+                copies.push((slice.clone(), at, lo, hi));
+            }
+        }
+    }
+    for (slice, at, lo, hi) in copies {
+        if let Some(mut view) = View::map(&slice, 1) {
+            // SAFETY: a page of the pool; the bytes DirectStorage just wrote.
+            unsafe { std::ptr::copy_nonoverlapping(view.bytes()[lo..hi].as_ptr(), (at + lo) as *mut u8, hi - lo) };
+            ZERO_STATS[3].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Whether each page `k` of `asked` already shows at `base + k * PAGE`
+/// (the views there are of the same section slices): mapping them again
+/// changes nothing but costs an unmap and a map of the host, whose price
+/// grows with the views of the section (0.5 ms, up to 5 ms, a call in the
+/// world's streaming: re\R5-streaming-carga.md).
+fn shows_already(physical: &Physical, base: usize, asked: &[usize]) -> bool {
+    asked.iter().enumerate().all(|(k, page)| {
+        let at = base + k * PAGE;
+        let Some(want) = physical.pages.get(page) else {
+            return false;
+        };
+        physical
+            .views
+            .range(..=at)
+            .next_back()
+            .filter(|(start, (size, _))| at < *start + size)
+            .is_some_and(|(start, (_, s))| {
+                Arc::ptr_eq(&s.section, &want.section) && s.index + (at - start) / PAGE == want.index
+            })
+    })
+}
+
+/// Whether a mapping of physical pages that already show where they are
+/// asked for is left as it is (`VICTORY_REMAP_SAME=1`; off by default: it
+/// is unmapped and mapped again, as before). Counted either way
+/// ([`remap_line`]). The bytes are the same physical bytes; what the GPU
+/// side guards there stays guarded, as no new contents came.
+fn remap_same() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        let on = std::env::var_os("VICTORY_REMAP_SAME").is_some_and(|v| v == "1");
+        tracing::info!(on, "mappings of physical pages already shown there are left as they are (VICTORY_REMAP_SAME=1)");
+        on
+    });
+    *ON
+}
+
+/// Whether the scatter form maps runs of consecutive addresses and
+/// consecutive slices of one section as one view (`VICTORY_SCATTER_RUNS=1`;
+/// off by default: one page a call, as before).
+fn scatter_runs() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        let on = std::env::var_os("VICTORY_SCATTER_RUNS").is_some_and(|v| v == "1");
+        tracing::info!(on, "the scatter form maps runs of consecutive pages as one view (VICTORY_SCATTER_RUNS=1)");
+        on
+    });
+    *ON
+}
+
+/// Since the start: calls of `XMemMapPhysicalPages` (scatter pages each
+/// one), pages asked, calls whose pages already showed there, scatter
+/// calls, scatter pages that could join the page before them.
+static REMAP_STATS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// Every 5 s at most: the counts of [`REMAP_STATS`].
+fn remap_line() {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static EPOCH: LazyLock<std::time::Instant> = LazyLock::new(std::time::Instant::now);
+    let now = EPOCH.elapsed().as_secs();
+    let last = LAST.load(Ordering::Relaxed);
+    if now < last + 5 || LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+        return;
+    }
+    let [calls, pages, same, scatters, joinable, fell_back] = [0, 1, 2, 3, 4, 5].map(|i| REMAP_STATS[i].load(Ordering::Relaxed));
+    tracing::info!(
+        "physical page mappings since the start: {calls} calls, {pages} pages; {same} calls asked for what already showed there \
+         (VICTORY_REMAP_SAME=1 leaves them); scatter: {scatters} calls, {joinable} pages that follow the one before in address \
+         and slice (VICTORY_SCATTER_RUNS=1 maps those together; {fell_back} runs were not one placeholder and went page by page)"
+    );
+}
+
 /// One page at each address; null `pages`, or a page number 0, unmaps
 /// (the title passes 0 for addresses to clear).
 pub extern "system" fn XMemMapPhysicalPagesScatter(
@@ -849,6 +1282,54 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
 ) -> BOOL {
     if addresses.is_null() {
         return 0;
+    }
+    REMAP_STATS[3].fetch_add(1, Ordering::Relaxed);
+    // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
+    let (all, numbers) = unsafe {
+        (
+            std::slice::from_raw_parts(addresses, n),
+            (!pages.is_null()).then(|| std::slice::from_raw_parts(pages, n)),
+        )
+    };
+    // Whether page `i` follows page `i - 1`: the next address, the next
+    // slice of the same section (both mapped, not cleared).
+    let follows = |i: usize| -> bool {
+        let Some(numbers) = numbers else { return false };
+        if i == 0 || numbers[i] == 0 || numbers[i - 1] == 0 || all[i] as usize != all[i - 1] as usize + PAGE {
+            return false;
+        }
+        let physical = physical();
+        match (physical.pages.get(&numbers[i - 1]), physical.pages.get(&numbers[i])) {
+            (Some(a), Some(b)) => Arc::ptr_eq(&a.section, &b.section) && b.index == a.index + 1,
+            _ => false,
+        }
+    };
+    let joinable = (1..n).filter(|&i| follows(i)).count();
+    REMAP_STATS[4].fetch_add(joinable as u64, Ordering::Relaxed);
+    if scatter_runs() && joinable > 0 {
+        let numbers = numbers.expect("joinable pages have numbers");
+        let mut i = 0;
+        while i < n {
+            let mut run = 1;
+            while i + run < n && follows(i + run) {
+                run += 1;
+            }
+            let page = if numbers[i] == 0 { std::ptr::null() } else { numbers[i..].as_ptr() };
+            if XMemMapPhysicalPages(all[i], run, page).is_null() {
+                if run == 1 {
+                    return 0;
+                }
+                // Not one placeholder: page by page, as before.
+                REMAP_STATS[5].fetch_add(1, Ordering::Relaxed);
+                for k in i..i + run {
+                    if XMemMapPhysicalPages(all[k], 1, numbers[k..].as_ptr()).is_null() {
+                        return 0;
+                    }
+                }
+            }
+            i += run;
+        }
+        return 1;
     }
     for i in 0..n {
         // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
@@ -877,6 +1358,11 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
 pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let (to, from, len) = (to as usize, from as usize, len as usize);
     let mut physical = physical();
+    let zero = ZERO_PAGES.load(Ordering::Acquire);
+    if zero && victory_gpu::zerocopy::contains(to, len) {
+        tracing::warn!(to = format_args!("{to:#x}"), len, "zero copy: the GPU's page mappings into the pool in the card's memory are not done");
+        return false;
+    }
     // As in `XMemMapPhysicalPages`: no read in place meets the gap.
     let _changing = victory_gpu::title_memory_remapping();
     unmap(&mut physical, to, len);
@@ -885,7 +1371,7 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
             break;
         }
         let at = from + k;
-        let Some(slice) = physical
+        let in_view = physical
             .views
             .range(..=at)
             .next_back()
@@ -893,8 +1379,8 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
             .map(|(base, (_, s))| Slice {
                 index: s.index + (at - base) / PAGE,
                 section: s.section.clone(),
-            })
-        else {
+            });
+        let Some(slice) = in_view.or_else(|| if zero { zero_slice(&physical, at) } else { None }) else {
             return false;
         };
         if !map(&mut physical, to + k, PAGE, slice) {
@@ -930,7 +1416,35 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
             0,
         )
     };
+    // `VICTORY_SCATTER_RUNS`: a run of pages that were mapped one by one is
+    // as many placeholders as pages; they are joined into one and the
+    // mapping tried again (the caller falls back to page by page).
+    let view = if view.Value as usize != base && len > PAGE && scatter_runs() {
+        // SAFETY: joins the placeholders that make up exactly the range
+        // (fails, changing nothing, if it is not made of whole ones), then
+        // maps the section there as above.
+        unsafe {
+            VirtualFree(base as *mut c_void, len, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS);
+            MapViewOfFile3(
+                slice.section.handle,
+                GetCurrentProcess(),
+                base as *const c_void,
+                (slice.index * PAGE) as u64,
+                len,
+                MEM_REPLACE_PLACEHOLDER,
+                PAGE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            )
+        }
+    } else {
+        view
+    };
     if view.Value as usize != base {
+        if len > PAGE && scatter_runs() {
+            // The scatter form maps these page by page instead.
+            return false;
+        }
         tracing::warn!(
             address = format_args!("{base:#x}"),
             len,
@@ -954,7 +1468,14 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
     victory_gpu::title_memory_view(base, len, slice.section.handle as usize, (slice.index * PAGE) as u64);
     add(T::RemapNotesUs, committed.elapsed().as_micros() as u64);
     for k in 0..len.div_ceil(PAGE) {
-        physical.shown.entry(slice.key(k)).or_default().push(base + k * PAGE);
+        let shown = physical.shown.entry(slice.key(k)).or_default();
+        if ZERO_PAGES.load(Ordering::Relaxed)
+            && let Some(&pool) = shown.iter().find(|&&a| victory_gpu::zerocopy::contains(a, PAGE))
+        {
+            // A page in a zero-copy pool mapped here too (`zero_map`).
+            note_zero_alias(pool, &[base + k * PAGE]);
+        }
+        shown.push(base + k * PAGE);
     }
     physical.views.insert(base, (len, slice));
     true
@@ -1486,6 +2007,29 @@ mod tests {
         assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
     }
 
+    /// `VICTORY_REMAP_SAME`'s test: the pages that show at an address are
+    /// told apart from others, page by page and across views.
+    #[test]
+    fn pages_already_shown_are_known() {
+        let pages = allocate(3);
+        let a = XMemVirtualAlloc(std::ptr::null_mut(), 3 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        assert!(!a.is_null());
+        let base = a as usize;
+        let at = |p: *mut c_void, page: usize| p.wrapping_byte_add(page * PAGE);
+        assert!(!shows_already(&physical(), base, &pages), "nothing mapped yet");
+        assert_eq!(XMemMapPhysicalPages(a, 3, pages.as_ptr()), a);
+        assert!(shows_already(&physical(), base, &pages));
+        assert!(shows_already(&physical(), base + PAGE, &pages[1..]), "inside the view");
+        assert!(!shows_already(&physical(), base, &[pages[1], pages[0]]), "other order");
+        // Page 2 mapped again at the second address: one view per page.
+        assert_eq!(XMemMapPhysicalPages(at(a, 1), 1, pages[2..].as_ptr()), at(a, 1));
+        assert!(shows_already(&physical(), base, &[pages[0], pages[2], pages[2]]));
+        assert!(!shows_already(&physical(), base, &pages));
+        assert_eq!(XMemMapPhysicalPages(a, 3, std::ptr::null()), a);
+        assert!(!shows_already(&physical(), base, &[pages[0]]));
+        assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
+    }
+
     #[test]
     fn mapping_no_pages_changes_nothing() {
         let pages = allocate(2);
@@ -1675,6 +2219,28 @@ mod tests {
         }
         assert!(shown_at(&pages, 0, 3 * PAGE).is_empty());
         assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
+    }
+
+    #[test]
+    fn physical_page_numbers_and_writes_continue_across_sections() {
+        let pages = allocate(33);
+        assert!(pages.windows(2).all(|pair| pair[1] == pair[0] + FRAMES));
+        let groups = runs(&pages, 0, pages.len() * PAGE).unwrap();
+        let mb = std::env::var("VICTORY_SECTION_MB").ok().and_then(|v| v.parse::<usize>().ok());
+        let expected: &[usize] = match mb {
+            Some(1) => &[16, 16, 1],
+            Some(2) => &[32, 1],
+            _ => &[33],
+        };
+        assert_eq!(groups.iter().map(|(_, count)| *count).collect::<Vec<_>>(), expected);
+        assert!(groups.iter().all(|(slice, _)| slice.index == 0));
+        // The last byte of a 2 MiB section and the first of the next.
+        let offset = 32 * PAGE - 1;
+        assert_eq!(page_window(&pages, offset, 2).is_none(), expected.len() > 1);
+        assert!(write_physical(&pages, offset, &[17, 29]));
+        assert_eq!(page_bytes(pages[31])[PAGE - 1], 17);
+        assert_eq!(page_bytes(pages[32])[0], 29);
+        assert_eq!(XMemFreePhysicalPages(pages.len(), pages.as_ptr()), 1);
     }
 
     #[test]

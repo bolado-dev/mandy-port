@@ -117,7 +117,8 @@ pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, USER_DATA_SPACE, USER_MEMORY_BASE, USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED,
-    VIEW_STRIDE_BITS, set_view_heap_limit, view_heap_limit,
+    VIEW_STRIDE_BITS, set_texture_use, set_texture_use_every, texture_use_every, set_view_heap_limit, texture_use, texture_use_counts, texture_use_slot,
+    texture_use_stamp, view_heap_limit, cbv_raw,
 };
 
 /// The loop limit without an override: 2^20.
@@ -211,6 +212,15 @@ pub fn translation_fingerprint() -> Vec<u8> {
     }
     out.extend_from_slice(&lower::host_max_wave().to_le_bytes());
     out.extend_from_slice(&shader::view_heap_limit().to_le_bytes());
+    // (Texture-use marks: a byte only when on, so the key of every
+    // translation without them stays what it was.)
+    if shader::texture_use() {
+        out.extend_from_slice(b"texture-use-marks:1");
+        // (1: as before, so caches warmed with every lane stay good.)
+        if shader::texture_use_every() > 1 {
+            out.extend_from_slice(&shader::texture_use_every().to_le_bytes());
+        }
+    }
     out.extend_from_slice(&loop_limit().to_le_bytes());
     out.push(group_sync());
     out.extend_from_slice(&shader_opt().to_le_bytes());

@@ -688,6 +688,26 @@ impl HostPipeline {
                 return None;
             }
         };
+        // `VICTORY_DUMP_DXIL=<folder>`: each stage's DXIL written there once
+        // (`<stage>-<hash>.dxil`), so NVIDIA's crash dump formatter can name
+        // the shader a GPU fault happened in (`nv-aftermath-format -b <folder>`;
+        // the dump only knows the driver's own hash of the DXIL).
+        static DUMP: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+        if let Some(dir) = DUMP.get_or_init(|| {
+            let dir = std::path::PathBuf::from(std::env::var_os("VICTORY_DUMP_DXIL")?);
+            std::fs::create_dir_all(&dir).ok()?;
+            tracing::info!(dir = %dir.display(), "each pipeline stage's DXIL is written there (VICTORY_DUMP_DXIL)");
+            Some(dir)
+        }) {
+            for (s, _) in &stages {
+                if let Some(t) = s.translated() {
+                    let file = dir.join(format!("{}-{}.dxil", s.stage, s.hash));
+                    if !file.exists() {
+                        let _ = std::fs::write(&file, &t.host.dxil);
+                    }
+                }
+            }
+        }
         let code = |i: usize| {
             stages.get(i).and_then(|(s, _)| s.translated()).map_or(
                 D3D12_SHADER_BYTECODE::default(),

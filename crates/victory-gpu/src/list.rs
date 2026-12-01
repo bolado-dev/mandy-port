@@ -18,6 +18,20 @@ use crate::object::{
 use crate::queue::Written;
 use crate::resource::PAGEABLE_IIDS;
 
+/// The entry point's call timed as method `M::$m` while the rest of the
+/// function runs (`VICTORY_LIST_PROFILE=1`, `crate::listprof`).
+macro_rules! prof {
+    ($m:ident) => {
+        #[cfg(windows)]
+        let _prof = crate::listprof::Guard::start(crate::listprof::M::$m);
+    };
+}
+
+/// List calls written down and translated by threads of ours
+/// (`VICTORY_THIN=1`, off by default).
+#[cfg(windows)]
+mod thin;
+
 const ALLOCATOR_IIDS: [Iid; 4] = [
     guid(
         0x6102dee4,
@@ -127,6 +141,14 @@ struct List {
     /// at them before it runs `host`.
     #[cfg(windows)]
     gate: Vec<ValueWait>,
+    /// A run of indirect executions is open in `state` (`crate::eimerge`):
+    /// the next other command ends it first ([`ei_end`]).
+    #[cfg(windows)]
+    ei_open: std::sync::atomic::AtomicBool,
+    /// With `VICTORY_THIN=1`: the calls written down and not translated yet
+    /// (touched by the thread that records the list only).
+    #[cfg(windows)]
+    thin: thin::Front,
 }
 
 /// One part of a title list cut at its waits: the waits the queue stands
@@ -143,16 +165,95 @@ const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 /// is a host GPU.
 #[cfg(windows)]
 fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+    with_state_as(this, Some(crate::eimerge::End::State), f);
+}
+
+/// [`with_state`] for a command that ends an open run of indirect
+/// executions (`crate::eimerge`) for `why`, before it does anything; `None`
+/// for an indirect execution, which may join the run.
+#[cfg(windows)]
+fn with_state_as(
+    this: This,
+    why: Option<crate::eimerge::End>,
+    f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State),
+) {
+    use std::sync::atomic::Ordering::Relaxed;
     let Some(list) = host_list(this) else { return };
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
+    crate::listprof::lap_ours(crate::listprof::P::Lock);
     // SAFETY: the title passes one of our lists.
-    let state = unsafe { &(*this.cast::<List>()).state };
-    f(list, &mut state.lock().unwrap_or_else(|e| e.into_inner()));
+    let title = unsafe { &*this.cast::<List>() };
+    let mut state = title.state.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(why) = why
+        && title.ei_open.load(Relaxed)
+    {
+        state.ei_end(list, why);
+    }
+    crate::listprof::lap(0);
+    f(list, &mut state);
+    crate::listprof::lap_ours(crate::listprof::P::Stats);
+    title.ei_open.store(state.ei_open(), Relaxed);
+    drop(state);
     #[cfg(feature = "diagnostics")]
     crate::copystat::recorded(started);
     #[cfg(feature = "diagnostics")]
     crate::profile::seen(crate::profile::Seen::Record);
+}
+
+/// Work of ours at a place in a title list (DLSS in place of the title's
+/// FidelityFX upscaling, `crate::streamline`): it is given the host list
+/// there and says whether it recorded into it; if it did, what the title set
+/// is set again before the title's next draw or dispatch.
+#[cfg(windows)]
+pub(crate) type External = Box<dyn FnOnce(&crate::host::HostList) -> bool + Send>;
+
+/// Runs `work` now, at this place of title list `this` (its host list
+/// records the title's calls as they come). False if the list records
+/// nowhere (no host GPU, or not one of our lists' host side).
+#[cfg(windows)]
+pub(crate) fn external(this: This, work: External) -> bool {
+    if this.is_null() || host_list(this).is_none() {
+        return false;
+    }
+    // A list whose calls are written down: the work is written down at this
+    // place too, and done there by the thread that translates it.
+    let work = match thin::put_external(this, work) {
+        Ok(()) => return true,
+        Err(work) => work,
+    };
+    run_external(this, work);
+    true
+}
+
+/// With `VICTORY_THIN=1`: before `lists` are submitted, all their calls are
+/// translated (waits for our threads). Nothing to do otherwise.
+#[cfg(windows)]
+pub(crate) fn thin_join(lists: &[This]) {
+    if thin::wanted() {
+        thin::join(lists);
+    }
+}
+
+/// With the frame line: what the written-down lists did (`VICTORY_THIN=1`).
+#[cfg(windows)]
+pub(crate) fn thin_line(frames: f64) {
+    thin::line(frames);
+}
+
+/// [`external`]'s work on the list that records `this`'s calls, under its
+/// draw state's lock as a draw or dispatch would be: open batches of
+/// indirect calls end in front of it (`VICTORY_INDIRECT_BATCH`), and the
+/// title's targets and the like are set again after it, since the library
+/// sets its own pipeline, roots and heaps.
+#[cfg(windows)]
+fn run_external(this: This, work: External) {
+    with_state_as(this, Some(crate::eimerge::End::Work), |host, state| {
+        state.external_boundary();
+        if work(host) {
+            state.replay(host);
+        }
+    });
 }
 
 /// The submission of `lists` has run: each gives its descriptor tables'
@@ -288,6 +389,28 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             idle.1 += bytes;
         }
     }
+}
+
+/// Ends the open run of indirect executions of list `this`
+/// (`crate::eimerge`) for `why`, before a command that does not go through
+/// [`with_state`] records anything. Nothing to do (one load) if none is
+/// open.
+#[cfg(windows)]
+fn ei_end(this: This, why: crate::eimerge::End) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if this.is_null() {
+        return;
+    }
+    // SAFETY: the title passes one of our lists.
+    let title = unsafe { &*this.cast::<List>() };
+    if !title.ei_open.load(Relaxed) {
+        return;
+    }
+    let mut state = title.state.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(host) = title.host.as_ref() {
+        state.ei_end(host, why);
+    }
+    title.ei_open.store(state.ei_open(), Relaxed);
 }
 
 /// A wait for a memory value recorded into list `this`, with waits cut
@@ -569,11 +692,20 @@ fn new_list(
         return E_INVALIDARG;
     }
     tracing::debug!(kind, "command list");
+    #[cfg(windows)]
+    let thin = thin::wanted() && thin::on();
+    #[cfg(not(windows))]
+    let thin = false;
     let list = Box::new(List {
-        object: if crate::device::newer() {
-            Object::new(&NEWER_LIST_FUNCTIONS)
-        } else {
-            Object::new(&LIST_FUNCTIONS)
+        object: match (crate::device::newer(), thin) {
+            (true, false) => Object::new(&NEWER_LIST_FUNCTIONS),
+            (false, false) => Object::new(&LIST_FUNCTIONS),
+            #[cfg(windows)]
+            (true, true) => Object::new(&NEWER_THIN_FUNCTIONS),
+            #[cfg(windows)]
+            (false, true) => Object::new(&THIN_FUNCTIONS),
+            #[cfg(not(windows))]
+            _ => unreachable!(),
         },
         kind,
         put: [0; 5],
@@ -601,6 +733,10 @@ fn new_list(
         earlier: Vec::new(),
         #[cfg(windows)]
         gate: Vec::new(),
+        #[cfg(windows)]
+        ei_open: std::sync::atomic::AtomicBool::new(false),
+        #[cfg(windows)]
+        thin: thin::Front::new(thin),
     });
     #[cfg(not(windows))]
     let _ = pipeline;
@@ -623,6 +759,9 @@ extern "system" fn list_query(this: This, iid: *const Iid, out: *mut This) -> HR
     object::answer(LIST, iid, object::is(iid, &LIST_IIDS).then_some(this), out)
 }
 extern "system" fn list_release(this: This) -> u32 {
+    // Written down and not translated yet: the translation names the list.
+    #[cfg(windows)]
+    thin::join_release(this);
     object::release_boxed::<List>(this)
 }
 extern "system" fn list_type(this: This) -> u32 {
@@ -630,13 +769,22 @@ extern "system" fn list_type(this: This) -> u32 {
     unsafe { (*this.cast::<List>()).kind }
 }
 extern "system" fn close(this: This) -> HRESULT {
+    prof!(Close);
+    #[cfg(windows)]
+    ei_end(this, crate::eimerge::End::Close);
     #[cfg(windows)]
     if let Some(host) = host_list(this) {
         host.close();
     }
+    // What this thread retired in a batch, kept no longer than its list.
+    #[cfg(windows)]
+    crate::host::retire_flush();
     S_OK
 }
 extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {
+    prof!(Reset);
+    #[cfg(windows)]
+    ei_end(this, crate::eimerge::End::Close);
     if allocator.is_null() {
         return E_INVALIDARG;
     }
@@ -749,7 +897,21 @@ const UAV_BARRIER: Barrier = Barrier {
 };
 
 /// Returns the console's barrier "actions" (none).
+/// The title waits for earlier work: batches of clamped indirect records a
+/// dispatch left open close (`VICTORY_INDIRECT_BATCH=2`; nothing otherwise).
+#[cfg(windows)]
+fn title_waited(this: This) {
+    if crate::draw::batch_defer() {
+        with_state(this, |_, state| state.title_waited());
+    }
+}
+
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
+    prof!(Barrier);
+    #[cfg(windows)]
+    ei_end(this, crate::eimerge::End::Barrier);
+    #[cfg(windows)]
+    title_waited(this);
     #[cfg(windows)]
     if let Some(list) = host_list(this)
         && !barriers.is_null()
@@ -826,6 +988,9 @@ extern "system" fn copy_buffer_region(
     src_offset: u64,
     len: u64,
 ) {
+    prof!(CopyBufferRegion);
+    #[cfg(windows)]
+    ei_end(this, crate::eimerge::End::Copy);
     #[cfg(windows)]
     if let Some(list) = host_list(this)
         && let Some(to) = buffer_range(dst, dst_offset, len)
@@ -858,6 +1023,9 @@ fn unlike(dst: This, src: This) -> bool {
 pub(crate) static SELF_COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
+    prof!(CopyResource);
+    #[cfg(windows)]
+    ei_end(this, crate::eimerge::End::Copy);
     #[cfg(windows)]
     {
         let Some(list) = host_list(this) else {
@@ -923,6 +1091,9 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
 }
 
 extern "system" fn copy_resource_x(this: This, dst: This, src: This, _flags: u32) {
+    prof!(CopyResourceX);
+    #[cfg(windows)]
+    ei_end(this, crate::eimerge::End::Copy);
     copy_resource(this, dst, src);
 }
 
@@ -948,6 +1119,9 @@ extern "system" fn copy_texture_region(
     src: *const CopyLocation,
     source_box: *const [u32; 6],
 ) {
+    prof!(CopyTextureRegion);
+    #[cfg(windows)]
+    ei_end(this, crate::eimerge::End::Copy);
     #[cfg(windows)]
     {
         use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
@@ -1179,6 +1353,9 @@ extern "system" fn copy_texture_region_x(
     source_box: *const [u32; 6],
     _flags: u32,
 ) {
+    prof!(CopyTextureRegionX);
+    #[cfg(windows)]
+    ei_end(this, crate::eimerge::End::Copy);
     copy_texture_region(this, dst, x, y, z, src, source_box);
 }
 
@@ -1190,6 +1367,9 @@ extern "system" fn resolve(
     src_sub: u32,
     format: u32,
 ) {
+    prof!(Resolve);
+    #[cfg(windows)]
+    ei_end(this, crate::eimerge::End::Copy);
     #[cfg(windows)]
     if let Some(list) = host_list(this)
         && let (Some(to), Some(from)) = (
@@ -1266,6 +1446,9 @@ extern "system" fn clear_rtv(
     count: u32,
     rects: *const Rect,
 ) {
+    prof!(ClearRtv);
+    #[cfg(windows)]
+    ei_end(this, crate::eimerge::End::Copy);
     #[cfg(windows)]
     {
         let (Some(list), Some(record)) = (host_list(this), crate::descriptor::rtv_record(handle))
@@ -1316,6 +1499,9 @@ extern "system" fn clear_dsv(
     count: u32,
     rects: *const Rect,
 ) {
+    prof!(ClearDsv);
+    #[cfg(windows)]
+    ei_end(this, crate::eimerge::End::Copy);
     #[cfg(windows)]
     {
         use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
@@ -1355,12 +1541,24 @@ extern "system" fn clear_dsv(
 /// `CopyMemoryToMemoryX(destination, source, size, flags)`: GPU addresses
 /// are title memory, copied at submission like buffer copies (if mapped).
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
+    prof!(CopyMemory);
+    #[cfg(windows)]
+    ei_end(this, crate::eimerge::End::Copy);
     #[cfg(windows)]
     if let Some(list) = host_list(this)
         && dst != 0
         && src != 0
     {
         let len = len as usize;
+        // With `VICTORY_STEPS_COMPACT=1`: a title copy whose destination is
+        // known (`crate::host::steps_compact`), not a run that may write
+        // anywhere; overlapping ranges stay a run (a move).
+        let (d, s) = (dst as usize, src as usize);
+        if crate::host::steps_compact() && (d.saturating_add(len) <= s || s.saturating_add(len) <= d) {
+            crate::substats::recorded(crate::substats::MEMORY_COPIES);
+            list.defer_copy(dst as *mut u8, src as *const u8, len);
+            return;
+        }
         list.defer(move || {
             if crate::texture::committed(src as *const u8, len)
                 && crate::texture::committed(dst as *const u8, len)
@@ -1376,12 +1574,16 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
 
 /// `DriverHintX(feature, value)`: no hints for the host.
 extern "system" fn driver_hint(_: This, _feature: u64, _value: u64) -> u64 {
+    prof!(DriverHint);
     0
 }
 
 /// `DispatchX(x, y, z, flags)`: a dispatch with console flags, which the
 /// host has no use for (the ray-tracing builder dispatches this way).
 extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, _flags: u32) {
+    prof!(DispatchX);
+    #[cfg(windows)]
+    ei_end(this, crate::eimerge::End::Work);
     #[cfg(windows)]
     state::dispatch(this, x, y, z);
     #[cfg(not(windows))]
@@ -1393,7 +1595,12 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, _flags: u32) {
 
 /// `BeginQuery`/`EndQuery(heap, type, index)`: queries are answered when
 /// resolved.
-extern "system" fn query_mark(_: This, _heap: This, _kind: u32, _index: u32) {}
+extern "system" fn query_mark(this: This, _heap: This, _kind: u32, _index: u32) {
+    #[cfg(windows)]
+    ei_end(this, crate::eimerge::End::Query);
+    #[cfg(not(windows))]
+    let _ = this;
+}
 
 /// `ResolveQueryData(heap, type, first, count, buffer, offset)`: writes
 /// each query's result into the buffer once the list has run. Timestamps
@@ -1411,6 +1618,9 @@ extern "system" fn resolve_queries(
     buffer: This,
     offset: u64,
 ) {
+    prof!(ResolveQueries);
+    #[cfg(windows)]
+    ei_end(this, crate::eimerge::End::Query);
     const OCCLUSION: u32 = 0;
     const BINARY: u32 = 1;
     const TIMESTAMP: u32 = 2;
@@ -1451,9 +1661,10 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
 };
 
 extern "system" fn set_pipeline(this: This, pipeline: This) {
+    prof!(SetPipeline);
     crate::pipeline::bound(pipeline);
     #[cfg(windows)]
-    with_state(this, |_, state| state.set_pipeline(pipeline));
+    with_state_as(this, Some(crate::eimerge::End::SetPipeline), |_, state| state.set_pipeline(pipeline));
     #[cfg(not(windows))]
     let _ = this;
 }
@@ -1462,11 +1673,19 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
 /// bottom of the pipe `(flags, control, address, size)`. Host lists order
 /// their own work and every submission is waited for, so there is nothing
 /// to do.
-extern "system" fn sync(_: This, _flags: u32, _control: u32, _address: u64, _size: u64) {}
+extern "system" fn sync(this: This, _flags: u32, _control: u32, _address: u64, _size: u64) {
+    #[cfg(windows)]
+    ei_end(this, crate::eimerge::End::Sync);
+    #[cfg(windows)]
+    title_waited(this);
+    #[cfg(not(windows))]
+    let _ = this;
+}
 
 /// Reset with console flags `(allocator, pipeline, flags)`; the flags only
 /// tune the console's command memory.
 extern "system" fn reset_x(this: This, allocator: This, pipeline: This, _flags: u32) -> HRESULT {
+    prof!(ResetX);
     reset(this, allocator, pipeline)
 }
 
@@ -1476,6 +1695,7 @@ extern "system" fn reset_x(this: This, allocator: This, pipeline: This, _flags: 
 /// its instance descriptions there (and wrote through our old
 /// `E_NOTIMPL` as a pointer).
 extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mut u8 {
+    prof!(AllocateUpload);
     let align = usize::try_from(alignment).unwrap_or(0).max(16);
     let Some(len) = usize::try_from(size).ok().and_then(|s| s.checked_add(align)) else {
         return std::ptr::null_mut();
@@ -1497,7 +1717,41 @@ extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mu
 /// Draw state the host has no use for (root signatures: ours come with
 /// the pipeline; depth order and shading rate hints): any arguments,
 /// nothing returned.
+#[cfg(not(windows))]
 extern "system" fn ignored_state(_: This) {}
+
+/// What `ignored_state` stands for elsewhere, by slot, each timed apart (`VICTORY_LIST_PROFILE`).
+extern "system" fn compute_signature(_: This) {
+    prof!(ComputeSignature);
+}
+extern "system" fn graphics_signature(_: This) {
+    prof!(GraphicsSignature);
+}
+extern "system" fn depth_order(_: This) {
+    prof!(DepthOrder);
+}
+extern "system" fn shading_rate(_: This) {
+    prof!(ShadingRate);
+}
+extern "system" fn unknown_470(_: This) {
+    prof!(Unknown470);
+}
+extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
+    prof!(BeginQuery);
+    query_mark(this, heap, kind, index);
+}
+extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
+    prof!(EndQuery);
+    query_mark(this, heap, kind, index);
+}
+extern "system" fn sync_top(this: This, flags: u32, control: u32, address: u64, size: u64) {
+    prof!(SyncTop);
+    sync(this, flags, control, address, size);
+}
+extern "system" fn sync_bottom(this: This, flags: u32, control: u32, address: u64, size: u64) {
+    prof!(SyncBottom);
+    sync(this, flags, control, address, size);
+}
 
 /// The title's draw state (decision 0007, step 3), kept for its draws or
 /// set on the host list at once. Without a host GPU these do nothing.
@@ -1518,6 +1772,7 @@ mod state {
     }
 
     pub(super) extern "system" fn topology(this: This, topology: u32) {
+        prof!(Topology);
         with_state(this, |list, s| s.set_topology(list, topology));
     }
     pub(super) extern "system" fn viewports(
@@ -1525,36 +1780,45 @@ mod state {
         count: u32,
         viewports: *const D3D12_VIEWPORT,
     ) {
+        prof!(Viewports);
         // (Through the draw state, which keeps them for the host list
         // that continues this one after a cut: `State::replay`.)
         with_state(this, |list, s| s.set_viewports(list, items(viewports, count)));
     }
     pub(super) extern "system" fn scissors(this: This, count: u32, rects: *const RECT) {
+        prof!(Scissors);
         with_state(this, |list, s| s.set_scissors(list, items(rects, count)));
     }
     pub(super) extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
+        prof!(BlendFactor);
         with_state(this, |list, s| {
             // SAFETY: the title passes four floats or null.
             s.set_blend_factor(list, unsafe { factor.as_ref() })
         });
     }
     pub(super) extern "system" fn stencil_ref(this: This, reference: u32) {
+        prof!(StencilRef);
         with_state(this, |list, s| s.set_stencil_ref(list, reference));
     }
     pub(super) extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
+        prof!(DepthBounds);
         with_state(this, |list, s| s.set_depth_bounds(list, min, max));
     }
     pub(super) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
+        prof!(Heaps);
         with_state(this, |_, s| s.set_heaps(items(heaps, count)));
     }
     pub(super) extern "system" fn compute_table(this: This, slot: u32, handle: u64) {
-        with_state(this, |_, s| s.set_table(true, slot, handle));
+        prof!(ComputeTable);
+        super::with_state_as(this, Some(crate::eimerge::End::Tables), |_, s| s.set_table(true, slot, handle));
     }
     pub(super) extern "system" fn graphics_table(this: This, slot: u32, handle: u64) {
-        with_state(this, |_, s| s.set_table(false, slot, handle));
+        prof!(GraphicsTable);
+        super::with_state_as(this, Some(crate::eimerge::End::Tables), |_, s| s.set_table(false, slot, handle));
     }
     pub(super) extern "system" fn compute_constant(this: This, slot: u32, value: u32, offset: u32) {
-        with_state(this, |_, s| s.set_constants(true, slot, &[value], offset));
+        prof!(ComputeConstant);
+        super::with_state_as(this, Some(crate::eimerge::End::Constants), |_, s| s.set_constants(true, slot, &[value], offset));
     }
     pub(super) extern "system" fn graphics_constant(
         this: This,
@@ -1562,7 +1826,8 @@ mod state {
         value: u32,
         offset: u32,
     ) {
-        with_state(this, |_, s| s.set_constants(false, slot, &[value], offset));
+        prof!(GraphicsConstant);
+        super::with_state_as(this, Some(crate::eimerge::End::Constants), |_, s| s.set_constants(false, slot, &[value], offset));
     }
     pub(super) extern "system" fn compute_constants(
         this: This,
@@ -1571,7 +1836,8 @@ mod state {
         values: *const u32,
         offset: u32,
     ) {
-        with_state(this, |_, s| {
+        prof!(ComputeConstants);
+        super::with_state_as(this, Some(crate::eimerge::End::Constants), |_, s| {
             s.set_constants(true, slot, items(values, count), offset)
         });
     }
@@ -1582,18 +1848,41 @@ mod state {
         values: *const u32,
         offset: u32,
     ) {
-        with_state(this, |_, s| {
+        prof!(GraphicsConstants);
+        super::with_state_as(this, Some(crate::eimerge::End::Constants), |_, s| {
             s.set_constants(false, slot, items(values, count), offset)
         });
     }
     /// Root constant buffer, shader resource and unordered access views.
-    pub(super) extern "system" fn compute_view(this: This, slot: u32, address: u64) {
-        with_state(this, |_, s| s.set_view(true, slot, address));
+    fn view(this: This, compute: bool, slot: u32, address: u64) {
+        super::with_state_as(this, Some(crate::eimerge::End::Views), |_, s| s.set_view(compute, slot, address));
     }
-    pub(super) extern "system" fn graphics_view(this: This, slot: u32, address: u64) {
-        with_state(this, |_, s| s.set_view(false, slot, address));
+    pub(super) extern "system" fn compute_cbv(this: This, slot: u32, address: u64) {
+        prof!(ComputeCbv);
+        view(this, true, slot, address);
+    }
+    pub(super) extern "system" fn compute_srv(this: This, slot: u32, address: u64) {
+        prof!(ComputeSrv);
+        view(this, true, slot, address);
+    }
+    pub(super) extern "system" fn compute_uav(this: This, slot: u32, address: u64) {
+        prof!(ComputeUav);
+        view(this, true, slot, address);
+    }
+    pub(super) extern "system" fn graphics_cbv(this: This, slot: u32, address: u64) {
+        prof!(GraphicsCbv);
+        view(this, false, slot, address);
+    }
+    pub(super) extern "system" fn graphics_srv(this: This, slot: u32, address: u64) {
+        prof!(GraphicsSrv);
+        view(this, false, slot, address);
+    }
+    pub(super) extern "system" fn graphics_uav(this: This, slot: u32, address: u64) {
+        prof!(GraphicsUav);
+        view(this, false, slot, address);
     }
     pub(super) extern "system" fn index_buffer(this: This, view: *const IndexView) {
+        prof!(IndexBuffer);
         // SAFETY: the title passes a view or null.
         with_state(this, |_, s| s.set_index_buffer(unsafe { view.as_ref() }));
     }
@@ -1603,6 +1892,7 @@ mod state {
         count: u32,
         views: *const VertexView,
     ) {
+        prof!(VertexBuffers);
         with_state(this, |_, s| {
             if views.is_null() {
                 s.clear_vertex_buffers(start, count);
@@ -1620,6 +1910,7 @@ mod state {
         one_range: i32,
         depth: *const u64,
     ) {
+        prof!(Targets);
         let handles: Vec<u64> = if one_range != 0 && !handles.is_null() {
             // SAFETY: the title passes the first handle.
             let first = unsafe { *handles };
@@ -1638,24 +1929,27 @@ mod state {
         first: u32,
         first_instance: u32,
     ) {
+        prof!(Draw);
         super::count_draw();
-        with_state(this, |list, s| {
+        super::with_state_as(this, Some(crate::eimerge::End::Work), |list, s| {
             s.draw(list, vertices, instances, first, first_instance)
         });
     }
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
+        prof!(Dispatch);
         super::count_dispatch();
-        with_state(this, |list, s| s.dispatch(list, x, y, z));
+        super::with_state_as(this, Some(crate::eimerge::End::Work), |list, s| s.dispatch(list, x, y, z));
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
     /// programs take `x` groups only.
     pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
+        prof!(DispatchMesh);
         super::count_draw();
         if y * z != 1 {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(x, y, z, "a mesh dispatch with y or z groups"));
         }
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+        super::with_state_as(this, Some(crate::eimerge::End::Work), |list, s| s.dispatch_mesh(list, x));
     }
     /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
     /// shortcut: dispatches whose group count is in GPU memory (indirect)
@@ -1667,13 +1961,14 @@ mod state {
         indirect: u64,
         _payload: u64,
     ) {
+        prof!(DispatchMeshX);
         super::count_draw();
         if indirect != 0 {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("indirect mesh dispatches dropped"));
             return;
         }
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+        super::with_state_as(this, Some(crate::eimerge::End::Work), |list, s| s.dispatch_mesh(list, x));
     }
     pub(super) extern "system" fn draw_indexed(
         this: This,
@@ -1683,8 +1978,9 @@ mod state {
         base: i32,
         first_instance: u32,
     ) {
+        prof!(DrawIndexed);
         super::count_draw();
-        with_state(this, |list, s| {
+        super::with_state_as(this, Some(crate::eimerge::End::Work), |list, s| {
             s.draw_indexed(list, indices, instances, first, base, first_instance)
         });
     }
@@ -1702,11 +1998,15 @@ mod state {
     pub(super) use super::ignored_state as compute_constant;
     pub(super) use super::ignored_state as compute_constants;
     pub(super) use super::ignored_state as compute_table;
-    pub(super) use super::ignored_state as compute_view;
+    pub(super) use super::ignored_state as compute_cbv;
+    pub(super) use super::ignored_state as compute_srv;
+    pub(super) use super::ignored_state as compute_uav;
     pub(super) use super::ignored_state as graphics_constant;
     pub(super) use super::ignored_state as graphics_constants;
     pub(super) use super::ignored_state as graphics_table;
-    pub(super) use super::ignored_state as graphics_view;
+    pub(super) use super::ignored_state as graphics_cbv;
+    pub(super) use super::ignored_state as graphics_srv;
+    pub(super) use super::ignored_state as graphics_uav;
     pub(super) use super::ignored_state as heaps;
     pub(super) use super::ignored_state as index_buffer;
     pub(super) use super::ignored_state as scissors;
@@ -1748,6 +2048,7 @@ extern "system" fn execute_indirect(
     count: This,
     count_offset: u64,
 ) {
+    prof!(ExecuteIndirect);
     count_draw();
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
@@ -1762,7 +2063,7 @@ extern "system" fn execute_indirect(
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
-        with_state(this, |list, s| {
+        with_state_as(this, None, |list, s| {
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
         });
     } else {
@@ -1946,6 +2247,8 @@ pub(crate) fn waits_by_list(lists: &[This]) -> Vec<Vec<ValueWait>> {
 }
 
 fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: bool) {
+    #[cfg(windows)]
+    title_waited(this);
     let wait = ValueWait {
         address,
         comparison,
@@ -1984,9 +2287,15 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
         .push((this as usize, wait));
 }
 extern "system" fn wait_value(this: This, address: u64, comparison: u32, reference: u64) {
+    prof!(Wait32);
+    #[cfg(windows)]
+    ei_end(this, crate::eimerge::End::Memory);
     wait_for(this, address, comparison, reference, false);
 }
 extern "system" fn wait_value64(this: This, address: u64, comparison: u32, reference: u64) {
+    prof!(Wait64);
+    #[cfg(windows)]
+    ei_end(this, crate::eimerge::End::Memory);
     wait_for(this, address, comparison, reference, true);
 }
 
@@ -1996,6 +2305,11 @@ extern "system" fn wait_value64(this: This, address: u64, comparison: u32, refer
 /// first, so only their ordering matters: one barrier on every shader
 /// write (the title's buffer barriers order compute passes).
 extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
+    prof!(BarrierGroups);
+    #[cfg(windows)]
+    ei_end(this, crate::eimerge::End::Barrier);
+    #[cfg(windows)]
+    title_waited(this);
     // Diagnostics: counted, and left out under `VICTORY_BARRIER_TEST=groups`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if count > 0 {
@@ -2022,10 +2336,16 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
 /// 64 bits: done when the list has run, as the GPU would. Flag 1 writes the
 /// GPU timestamp instead (64-bit form), flag 2 the system timestamp.
 extern "system" fn write32(this: This, address: u64, value: u32, _flush: u32, _flags: u32) {
+    prof!(Write32);
+    #[cfg(windows)]
+    ei_end(this, crate::eimerge::End::Memory);
     defer_write(this, address, Written::Value(u64::from(value)), 4);
     value_written(this, address, u64::from(value));
 }
 extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, flags: u32) {
+    prof!(Write64);
+    #[cfg(windows)]
+    ei_end(this, crate::eimerge::End::Memory);
     const GPU_TIMESTAMP: u32 = 1;
     const SYSTEM_TIMESTAMP: u32 = 2;
     let what = match flags {
@@ -2135,20 +2455,20 @@ const METHODS: [(usize, *const ()); 52] = [
     (25, set_pipeline as *const ()),              // 0xc8
     (26, barrier as *const ()),                   // 0xd0
     (32, state::heaps as *const ()),              // 0x100
-    (33, ignored_state as *const ()),             // 0x108 compute root signature
-    (34, ignored_state as *const ()),             // 0x110 graphics root signature
+    (33, compute_signature as *const ()),             // 0x108 compute root signature
+    (34, graphics_signature as *const ()),             // 0x110 graphics root signature
     (35, state::compute_table as *const ()),      // 0x118
     (36, state::graphics_table as *const ()),     // 0x120
     (37, state::compute_constant as *const ()),   // 0x128
     (38, state::graphics_constant as *const ()),  // 0x130
     (39, state::compute_constants as *const ()),  // 0x138
     (40, state::graphics_constants as *const ()), // 0x140
-    (41, state::compute_view as *const ()),       // 0x148 CBV
-    (42, state::graphics_view as *const ()),      // 0x150 CBV
-    (43, state::compute_view as *const ()),       // 0x158 SRV
-    (44, state::graphics_view as *const ()),      // 0x160 SRV
-    (45, state::compute_view as *const ()),       // 0x168 UAV
-    (46, state::graphics_view as *const ()),      // 0x170 UAV
+    (41, state::compute_cbv as *const ()),      // 0x148 CBV
+    (42, state::graphics_cbv as *const ()),     // 0x150 CBV
+    (43, state::compute_srv as *const ()),      // 0x158 SRV
+    (44, state::graphics_srv as *const ()),     // 0x160 SRV
+    (45, state::compute_uav as *const ()),      // 0x168 UAV
+    (46, state::graphics_uav as *const ()),     // 0x170 UAV
     (47, state::index_buffer as *const ()),       // 0x178
     (48, state::vertex_buffers as *const ()),     // 0x180
     (50, state::targets as *const ()),            // 0x190
@@ -2161,23 +2481,23 @@ const METHODS: [(usize, *const ()); 52] = [
     (70, write64 as *const ()),                   // 0x230
     (71, wait_value as *const ()),                // 0x238, 32 bits
     (72, wait_value64 as *const ()),              // 0x240, 64 bits
-    (73, ignored_state as *const ()),             // 0x248 pixel shader depth order
+    (73, depth_order as *const ()),             // 0x248 pixel shader depth order
     (83, copy_texture_region_x as *const ()),     // 0x298
     (84, copy_resource_x as *const ()),           // 0x2a0
-    (124, ignored_state as *const ()),            // 0x3e0 shading rate
+    (124, shading_rate as *const ()),            // 0x3e0 shading rate
     (127, state::dispatch_mesh as *const ()),     // 0x3f8 mesh dispatch
 ];
 /// The rest of [`METHODS`], kept apart only to stay readable.
 const MORE_METHODS: [(usize, *const ()); 9] = [
-    (28, query_mark as *const ()),             // 0xe0 BeginQuery
-    (29, query_mark as *const ()),             // 0xe8 EndQuery
+    (28, begin_query as *const ()),             // 0xe0 BeginQuery
+    (29, end_query as *const ()),             // 0xe8 EndQuery
     (30, resolve_queries as *const ()),        // 0xf0
     (78, dispatch_x as *const ()),             // 0x270
     (98, state::dispatch_mesh_x as *const ()), // 0x310
     (99, driver_hint as *const ()),            // 0x318
     // Pipeline syncs at the top and bottom of the pipe, 0x408 and 0x410.
-    (129, sync as *const ()),
-    (130, sync as *const ()),
+    (129, sync_top as *const ()),
+    (130, sync_bottom as *const ()),
     (137, reset_x as *const ()), // 0x448
 ];
 
@@ -2199,7 +2519,7 @@ const fn newer_slot(slot: usize) -> usize {
 /// shortcut: 0x470's purpose is unknown; ignored until a title shows it
 /// matters.
 const NEWER_METHODS: [(usize, *const ()); 3] = [
-    (142, ignored_state as *const ()),
+    (142, unknown_470 as *const ()),
     (146, barrier_groups as *const ()),
     (148, allocate_upload as *const ()),
 ];
@@ -2228,11 +2548,24 @@ const fn list_table(newer: bool) -> [*const (); 160] {
 /// titles add.
 static LIST_FUNCTIONS: Table<160> = Table(list_table(false));
 static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
+/// The same with the methods that record written down (`VICTORY_THIN=1`).
+#[cfg(windows)]
+static THIN_FUNCTIONS: Table<160> = Table(thin::table(false));
+#[cfg(windows)]
+static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    /// No title list, no work: the caller (DLSS) leaves the upscaling to
+    /// the title's own.
+    #[cfg(windows)]
+    #[test]
+    fn external_work_needs_a_list() {
+        assert!(!external(std::ptr::null(), Box::new(|_| panic!("ran without a list"))));
+    }
 
     #[test]
     fn every_inline_command_falls_back_to_the_table() {

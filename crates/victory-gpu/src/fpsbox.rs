@@ -29,7 +29,8 @@
 //! buffer is written again only three texts (three seconds) after it was
 //! last recorded, so a present still in the air reads what it was recorded
 //! with. Off by default here (`VICTORY_FPS_COUNTER=1`: the box;
-//! `VICTORY_FPS_COUNTER=fps`: the frame rate alone).
+//! `VICTORY_FPS_COUNTER=fps`: the frame rate alone); F3 and the F1 menu
+//! change it while the title runs.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -42,8 +43,8 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 static TENTHS: AtomicU32 = AtomicU32::new(u32::MAX);
 
 /// What is drawn: nothing, the frame rate alone, or the whole box.
-#[derive(Clone, Copy, PartialEq)]
-enum Mode {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Mode {
     Off,
     Rate,
     All,
@@ -54,15 +55,31 @@ pub(crate) fn wanted() -> bool {
     mode() != Mode::Off
 }
 
-fn mode() -> Mode {
-    static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("VICTORY_FPS_COUNTER").as_deref() {
-        Ok("fps") => Mode::Rate,
-        Ok("1" | "all") => Mode::All,
-        // Off unless asked on this branch: our captures, frame checks and
-        // recordings read the picture as the title drew it.
+/// [`Mode`] as a number: 0, 1, 2; `u8::MAX` until first asked.
+static MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
+
+pub(crate) fn mode() -> Mode {
+    let mut n = MODE.load(Ordering::Relaxed);
+    if n == u8::MAX {
+        n = match std::env::var("VICTORY_FPS_COUNTER").as_deref() {
+            Ok("fps") => 1,
+            Ok("1" | "all") => 2,
+            // Off unless asked on this branch: our captures, frame checks and
+            // recordings read the picture as the title drew it.
+            _ => 0,
+        };
+        MODE.store(n, Ordering::Relaxed);
+    }
+    match n {
+        1 => Mode::Rate,
+        2 => Mode::All,
         _ => Mode::Off,
-    })
+    }
+}
+
+/// What is drawn from the next present on (the F1 menu and F3, `crate::menu`).
+pub(crate) fn set_mode(mode: Mode) {
+    MODE.store(mode as u8, Ordering::Relaxed);
 }
 
 /// The frame rate just measured.
@@ -130,7 +147,15 @@ const RATE_COLUMNS: usize = 10;
 fn lines(tenths: u32, stats: Option<crate::stats::Stats>, card: Option<(u64, u64)>) -> Vec<String> {
     let gb = |mb: f64| mb / 1024.0;
     let mut out = Vec::with_capacity(6);
-    out.push(if tenths > 0 { format!("{}  {:.0} MS", text(tenths), 10_000.0 / f64::from(tenths)) } else { text(tenths) });
+    // With frame generation on: the frames shown a second beside those rendered.
+    let per = crate::streamline::shown_per_frame();
+    out.push(if tenths > 0 && per > 1 {
+        format!("{}  SHOWN {:.1}", text(tenths), f64::from(tenths * per) / 10.0)
+    } else if tenths > 0 {
+        format!("{}  {:.0} MS", text(tenths), 10_000.0 / f64::from(tenths))
+    } else {
+        text(tenths)
+    });
     match stats {
         Some(s) => {
             out.push(format!("CPU {:.0}%  GAME {:.1} CORES", s.cpu_all, s.cores));

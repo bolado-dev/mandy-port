@@ -273,7 +273,9 @@ struct Views {
     /// (`crate::watch` guards them all).
     pages: BTreeMap<(usize, u64), Vec<usize>>,
     /// Sections by handle: bytes, and whether made committed.
-    sections: Vec<(usize, u64, bool)>,
+    /// (A map: with `VICTORY_SECTION_MB` an allocation is many sections,
+    /// thousands of them, and a list was searched at every write.)
+    sections: BTreeMap<usize, (u64, bool)>,
     /// With `VICTORY_ALIAS_BACK=1` (`crate::watch::write_back`): a view of
     /// our own of each section, whole, by the section's handle (0 where
     /// mapping it failed).
@@ -283,7 +285,7 @@ struct Views {
 static VIEWS: Mutex<Views> = Mutex::new(Views {
     views: BTreeMap::new(),
     pages: BTreeMap::new(),
-    sections: Vec::new(),
+    sections: BTreeMap::new(),
     aliases: BTreeMap::new(),
 });
 
@@ -296,8 +298,7 @@ fn views() -> std::sync::MutexGuard<'static, Views> {
 pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
     {
         let mut v = views();
-        v.sections.retain(|s| s.0 != section);
-        v.sections.push((section, bytes, committed));
+        v.sections.insert(section, (bytes, committed));
         // A handle used again: the section it named is closed, which it is
         // only once no title view shows it (each holds it open), so no write
         // through our view of it is under way (`alias_targets` is asked under
@@ -323,6 +324,21 @@ pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
     }
 }
 
+/// The runtime closed its handle of a section (`VICTORY_SECTION_MB`, from
+/// fxceless PR #1274): its census entry goes, and our own view of it
+/// (landing beside, `write_own`) is unmapped before Windows can give the
+/// number to another section. The `VICTORY_ALIAS_BACK` view stays until
+/// the number comes round again ([`title_memory_section`]): a title view may
+/// still show the section, and `alias_targets` is asked under one.
+pub fn title_memory_section_closed(section: usize) {
+    views().sections.remove(&section);
+    let mut own = OWN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(Some(view)) = own.as_mut().and_then(|views| views.remove(&section)) {
+        // SAFETY: write_own uses this mapping only while it holds OWN.
+        unsafe { mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: view.base as *mut c_void }) };
+    }
+}
+
 /// For `crate::watch::write_back`: the title addresses `[at, at + len)` as
 /// pieces `(address, bytes, address in our own view of the same section
 /// bytes)`, if title views show all of it; our view of a section is mapped
@@ -343,7 +359,7 @@ pub(crate) fn alias_targets(at: usize, len: usize) -> Option<Vec<(usize, usize, 
         let alias = match v.aliases.get(&section) {
             Some(&alias) => alias,
             None => {
-                let size = v.sections.iter().find(|s| s.0 == section).map(|s| s.1)?;
+                let size = v.sections.get(&section).map(|s| s.0)?;
                 let size = usize::try_from(size).ok()?;
                 // SAFETY: a section handle of the runtime's that a title
                 // view shows now (so open); a view of all of it, ours.
@@ -501,6 +517,10 @@ pub(crate) fn views_of_section(section: usize, offset: u64, len: usize) -> Vec<(
 /// `VICTORY_BACK_OWN_VIEW=alt`: twenty seconds with, twenty without, in
 /// turn, each change said in the log, for measuring it in one scene.
 pub(crate) fn back_own() -> bool {
+    // `VICTORY_OWN_ECHO=1` (`crate::own::echo`) stores this way too.
+    if crate::own::echo() {
+        return true;
+    }
     /// 0 off, 1 on, 2 in turn.
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     match *MODE.get_or_init(|| match std::env::var("VICTORY_BACK_OWN_VIEW").as_deref() {
@@ -562,7 +582,7 @@ pub(crate) fn write_own(at: usize, bytes: &[u8]) -> Option<Vec<usize>> {
         if shown.len() > crate::watch::MANY_VIEWS {
             return None;
         }
-        let section_bytes = v.sections.iter().find(|s| s.0 == section)?.1;
+        let &(section_bytes, _) = v.sections.get(&section)?;
         (section, offset, shown, section_bytes)
     };
     if offset + bytes.len() as u64 > section_bytes {
@@ -680,7 +700,7 @@ fn hr<T>(result: &windows::core::Result<T>) -> String {
 
 /// A queue, a list and a fence of the probe's own on `device`: nothing of
 /// the host's submissions is touched.
-struct Rig {
+pub(crate) struct Rig {
     device: ID3D12Device,
     queue: ID3D12CommandQueue,
     allocator: ID3D12CommandAllocator,
@@ -700,7 +720,7 @@ impl Drop for Rig {
 }
 
 impl Rig {
-    fn new(device: &ID3D12Device) -> windows::core::Result<Rig> {
+    pub(crate) fn new(device: &ID3D12Device) -> windows::core::Result<Rig> {
         // SAFETY: plain creation of objects of our own.
         unsafe {
             let queue: ID3D12CommandQueue =
@@ -715,7 +735,7 @@ impl Rig {
     }
 
     /// Records with `record`, runs it and waits (ten seconds at most).
-    fn run(&mut self, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> windows::core::Result<()> {
+    pub(crate) fn run(&mut self, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> windows::core::Result<()> {
         // SAFETY: our own list and queue, one run at a time.
         unsafe {
             self.allocator.Reset()?;
@@ -1206,9 +1226,13 @@ fn census_of(spans: &[(u64, u64, bool)]) -> Vec<String> {
         bytes >> 20,
         big >> 20
     ));
-    for &(_, bytes, committed) in &v.sections {
+    let mut groups = BTreeMap::new();
+    for &section in v.sections.values() {
+        *groups.entry(section).or_insert(0usize) += 1;
+    }
+    for ((bytes, committed), count) in groups {
         lines.push(format!(
-            "census, a section of {} MB, {}",
+            "census, {count} sections of {} MB each, {}",
             bytes >> 20,
             if committed { "committed: it can be opened as one heap" } else { "reserved: refused as a heap until it is made with SEC_COMMIT" }
         ));

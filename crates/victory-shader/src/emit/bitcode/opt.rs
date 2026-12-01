@@ -1021,6 +1021,46 @@ impl Module {
         u
     }
 
+    /// Over the blocks reached from the entry: whether the code discards,
+    /// and whether it writes memory (stores and atomics) other than
+    /// through a view picked from the heap at the constant slot `own`
+    /// (the texture-use marks, `shader::TEXTURE_USE`).
+    pub(crate) fn discards_and_writes_besides(&self, own: u32) -> (bool, bool) {
+        let reached = self.reached();
+        // Whether handle `h` is `annotateHandle(createHandleFromHeap(own, ..))`.
+        let is_own = |h: V| -> bool {
+            let call = |v: V| -> Option<(&str, &Vec<V>)> {
+                let V::Inst(i) = v else { return None };
+                let Op::Call(f, args) = &self.insts[i as usize].op else { return None };
+                Some((self.funcs[*f as usize].name.as_str(), args))
+            };
+            let Some(("dx.op.annotateHandle", args)) = call(h) else { return false };
+            let Some(&inner) = args.get(1) else { return false };
+            let Some(("dx.op.createHandleFromHeap", args)) = call(inner) else { return false };
+            args.get(1).and_then(|&k| self.int_k(k)).is_some_and(|(_, k)| k == u64::from(own))
+        };
+        let (mut discards, mut writes) = (false, false);
+        for (_, blk) in self.blocks.iter().enumerate().filter(|(b, _)| reached[*b]) {
+            for &i in &blk.body {
+                let Op::Call(f, args) = &self.insts[i as usize].op else {
+                    continue;
+                };
+                let name = self.funcs[*f as usize].name.as_str();
+                let name = name.strip_prefix("dx.op.").unwrap_or(name);
+                if name == "discard" {
+                    discards = true;
+                } else if name.starts_with("bufferStore")
+                    || name.starts_with("rawBufferStore")
+                    || name.starts_with("textureStore")
+                    || name.starts_with("atomic")
+                {
+                    writes |= !args.get(1).is_some_and(|&h| is_own(h));
+                }
+            }
+        }
+        (discards, writes)
+    }
+
     /// A constant table no remaining load reads leaves the module (the
     /// validator refuses an internal declaration nothing uses). Shared
     /// memory stays declared whether it is read or not.

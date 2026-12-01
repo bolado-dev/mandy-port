@@ -93,6 +93,58 @@ pub(crate) fn marked() -> bool {
     }
 }
 
+/// Passes between two compares of every kept slot's record with
+/// `VICTORY_HEAP_SCAN_ALT` ([`scan_due`]).
+pub(crate) const SCAN_ALT_EVERY: u64 = 16;
+
+/// What `VICTORY_HEAP_SCAN_ALT` says: 0 unset (off), 1 on, 2 in turn.
+fn scan_alt_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_HEAP_SCAN_ALT").as_deref() {
+        Ok("1") => 1,
+        Ok("alt") => 2,
+        _ => 0,
+    })
+}
+
+/// Whether the slow compare is on in `mode` `secs` after the start.
+fn scan_alt_slow(mode: u8, secs: u64) -> bool {
+    match mode {
+        0 => false,
+        1 => true,
+        _ => (secs / 20) % 2 == 1,
+    }
+}
+
+/// Whether pass `pass` of the marked pass compares the records of all its
+/// kept slots with title memory (`VICTORY_HEAP_SCAN_ALT=1`: every
+/// [`SCAN_ALT_EVERY`] passes; off by default: every pass; `alt`: twenty
+/// seconds each, in turn, each change said in the log). After AnyXboxX PR
+/// #394: in its spike windows that compare (164,000-227,000 slots a frame)
+/// was 43 % of the time lost; with every 16 passes, 15.2 fps against 14.2
+/// and one 5 s window over 100 ms a frame against four (RTX 4070 SUPER).
+/// What changes: a record the title copies past the API, into a slot that
+/// stays kept, is seen up to 15 passes (frames) later. Slots the API
+/// writes, slots whose table entry was freed, orphans every 16 passes and
+/// everything every [`FULL_EVERY`] passes are as before.
+pub(crate) fn scan_due(pass: u64) -> bool {
+    let mode = scan_alt_mode();
+    if mode == 0 {
+        return true;
+    }
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let slow = scan_alt_slow(mode, EPOCH.get_or_init(std::time::Instant::now).elapsed().as_secs());
+    static LAST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+    if LAST.swap(u8::from(slow), std::sync::atomic::Ordering::Relaxed) != u8::from(slow) {
+        tracing::info!(
+            "the marked heap pass compares every kept slot's record (VICTORY_HEAP_SCAN_ALT{}): {}",
+            if mode == 2 { "=alt" } else { "=1" },
+            if slow { "every 16 passes" } else { "every pass, as usual" }
+        );
+    }
+    !slow || pass.is_multiple_of(SCAN_ALT_EVERY)
+}
+
 /// A slot's record in title memory: the tag and two words
 /// (`descriptor::record_at`).
 pub(crate) type Record = [u32; 3];
@@ -189,6 +241,9 @@ impl<C: Clone> Picked<C> {
             self.clear();
             return all();
         }
+        // `VICTORY_HEAP_SCAN_ALT`: the records of all kept slots compared
+        // only every [`SCAN_ALT_EVERY`] passes ([`scan_due`]).
+        let scan = scan_due(pass);
         let mut due = changed;
         for e in forgotten {
             if let Some(slots) = self.by_entry.remove(&e) {
@@ -200,10 +255,15 @@ impl<C: Clone> Picked<C> {
                 );
             }
         }
-        due.extend(self.slots.iter().filter(|&(&slot, kept)| record(slot) != Some(kept.record)).map(|(&slot, _)| slot));
+        if scan {
+            due.extend(self.slots.iter().filter(|&(&slot, kept)| record(slot) != Some(kept.record)).map(|(&slot, _)| slot));
+        }
         let orphans_too = pass.is_multiple_of(ORPHANS_EVERY);
         due.extend(
-            self.orphans.iter().filter(|&(&slot, &seen)| orphans_too || record(slot) != Some(seen)).map(|(&slot, _)| slot),
+            self.orphans
+                .iter()
+                .filter(|&(&slot, &seen)| orphans_too || (scan && record(slot) != Some(seen)))
+                .map(|(&slot, _)| slot),
         );
         due.sort_unstable();
         due.dedup();
@@ -435,5 +495,17 @@ mod tests {
             let want: Vec<u32> = if n.is_multiple_of(ORPHANS_EVERY) { vec![0, 1, 2, 3] } else { vec![2] };
             assert_eq!(due, want, "pass {n}");
         }
+    }
+
+    #[test]
+    fn the_scan_alt_is_slow_only_in_its_slow_phase() {
+        assert!(!scan_alt_slow(0, 0));
+        assert!(!scan_alt_slow(0, 1000));
+        assert!(scan_alt_slow(1, 0));
+        assert!(!scan_alt_slow(2, 19));
+        assert!(scan_alt_slow(2, 20));
+        assert!(!scan_alt_slow(2, 40));
+        // Unset in the tests' environment: every pass compares.
+        assert!((0..40).all(scan_due));
     }
 }
