@@ -27,7 +27,7 @@ Registro compartido de las tareas de [optimization-plan.md](optimization-plan.md
 |---|---|---|---|---|---|---|---|
 | 0.1 | Ahorro de tokens: scripts de resumen, `medir` y `comparar` | pendiente | | | | | |
 | — | Escena fija (partida guardada, últimos 90 s en la celda) | en curso | bolado-dev | local (guion de medida, fuera del repo) | falta validar con 2 pasadas iguales | 2026-12-01 | el guion aún no está en el repo |
-| D1 | Mapa del linaje del fork | pendiente | | | | | |
+| D1 | Mapa del linaje del fork | en curso | bolado-dev (agente) | local/fx-bc | | 2026-12-02 | |
 | D2 | Ruta crítica de un frame (`VICTORY_TIMELINE`) | pendiente | | | | | |
 | D3 | Coste de GPU por pipeline o shader | pendiente | | | | | |
 | D4 | Contabilidad de la VRAM | pendiente | | | | | |
